@@ -17,8 +17,9 @@
 CMakeUserPresets.json
 compile_commands.json
 
-# Local toolchain (portable CMake used during development)
-/tools/
+# Local toolchain (portable CMake used during development lives outside the
+# repo; never ignore the source `Tools/` directory)
+/cmake-*/
 
 # OS
 Thumbs.db

@@ -1,0 +1,153 @@
+// Headless smoke test for the JUCE plugin glue.
+//
+// It constructs the real AudioProcessor (no window), renders MIDI through the
+// engine, checks that audio and voice activity appear, exercises MIDI routing
+// modes, and round-trips plugin state. This is what catches "it builds but the
+// plugin is silent / crashes on load" before a DAW is involved.
+
+#include <cmath>
+#include <cstdio>
+
+#include <juce_events/juce_events.h>
+#include <juce_gui_basics/juce_gui_basics.h>
+
+#include "PluginProcessor.h"
+
+namespace {
+
+int failures = 0;
+
+void check(bool condition, const char* what) {
+  if (!condition) {
+    ++failures;
+    std::printf("  FAIL: %s\n", what);
+  }
+}
+
+float renderFor(AcnaPlaitboxAudioProcessor& processor,
+                int blocks,
+                int blockSize,
+                juce::MidiBuffer firstBlockMidi = {}) {
+  juce::AudioBuffer<float> buffer(2, blockSize);
+  float peak = 0.0f;
+
+  for (int block = 0; block < blocks; ++block) {
+    buffer.clear();
+    juce::MidiBuffer midi;
+    if (block == 0) {
+      midi = firstBlockMidi;
+    }
+    processor.processBlock(buffer, midi);
+    for (int ch = 0; ch < buffer.getNumChannels(); ++ch) {
+      const float* data = buffer.getReadPointer(ch);
+      for (int i = 0; i < blockSize; ++i) {
+        peak = std::max(peak, std::fabs(data[i]));
+      }
+    }
+  }
+  return peak;
+}
+
+}  // namespace
+
+int main() {
+  juce::ScopedJuceInitialiser_GUI juceInit;
+
+  std::printf("ACNA PLAITBOX plugin smoke test\n");
+
+  constexpr int kBlock = 256;
+  constexpr double kRate = 48000.0;
+
+  AcnaPlaitboxAudioProcessor processor;
+  processor.setPlayConfigDetails(0, 2, kRate, kBlock);
+  processor.prepareToPlay(kRate, kBlock);
+
+  // ---- silence before any note -----------------------------------------
+  {
+    const float peak = renderFor(processor, 8, kBlock);
+    check(peak < 1.0e-6f, "engine is silent with no notes");
+  }
+
+  // ---- round robin: a note produces audio and activates a voice ---------
+  {
+    juce::MidiBuffer midi;
+    midi.addEvent(juce::MidiMessage::noteOn(1, 60, 0.9f), 0);
+    const float peak = renderFor(processor, 40, kBlock, midi);
+    std::printf("  round-robin note peak: %.4f\n", peak);
+    check(peak > 1.0e-3f, "note produces audio");
+    check(processor.voices().activeVoiceCount() > 0, "a voice is active");
+  }
+
+  processor.panic();
+  renderFor(processor, 300, kBlock);  // let tails retire (silence hold is 200 ms)
+
+  // ---- per-channel routing ---------------------------------------------
+  {
+    processor.setMidiMode(0);
+    juce::MidiBuffer midi;
+    midi.addEvent(juce::MidiMessage::noteOn(3, 55, 0.8f), 0);
+    renderFor(processor, 4, kBlock, midi);
+    check(processor.voices().voice(2).active(), "channel 3 routes to voice 3");
+    check(!processor.voices().voice(0).active(), "channel 3 does not use voice 1");
+    processor.panic();
+    renderFor(processor, 300, kBlock);
+    processor.setMidiMode(1);
+  }
+
+  // ---- voice configuration and mute ------------------------------------
+  {
+    acna::VoiceConfig config = processor.voiceConfig(4);
+    config.model = 7;
+    config.pan = -0.5f;
+    processor.setVoiceConfig(4, config);
+    check(processor.voiceConfig(4).model == 7, "voice config round trip");
+
+    processor.setVoiceMute(4, true);
+    check(processor.voiceMute(4), "mute flag stored");
+    processor.setVoiceMute(4, false);
+    check(!processor.voiceMute(4), "unmute flag stored");
+  }
+
+  // ---- state round trip ------------------------------------------------
+  {
+    juce::MemoryBlock state;
+    processor.getStateInformation(state);
+    check(state.getSize() > 0, "state is not empty");
+
+    AcnaPlaitboxAudioProcessor restored;
+    restored.setPlayConfigDetails(0, 2, kRate, kBlock);
+    restored.prepareToPlay(kRate, kBlock);
+    restored.setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+
+    check(restored.voiceConfig(4).model == 7, "voice model restored");
+    check(std::fabs(restored.voiceConfig(4).pan + 0.5f) < 1.0e-4f, "pan restored");
+    check(restored.midiMode() == 1, "midi mode restored");
+
+    juce::MidiBuffer midi;
+    midi.addEvent(juce::MidiMessage::noteOn(1, 64, 0.9f), 0);
+    const float peak = renderFor(restored, 40, kBlock, midi);
+    std::printf("  restored instance peak: %.4f\n", peak);
+    check(peak > 1.0e-3f, "restored instance makes sound");
+  }
+
+  // ---- mono output layout ----------------------------------------------
+  {
+    AcnaPlaitboxAudioProcessor mono;
+    mono.setPlayConfigDetails(0, 1, kRate, kBlock);
+    mono.prepareToPlay(kRate, kBlock);
+    juce::AudioBuffer<float> buffer(1, kBlock);
+    buffer.clear();
+    juce::MidiBuffer midi;
+    midi.addEvent(juce::MidiMessage::noteOn(1, 60, 0.9f), 0);
+    mono.processBlock(buffer, midi);
+    bool finite = true;
+    for (int i = 0; i < kBlock; ++i) {
+      finite = finite && std::isfinite(buffer.getReadPointer(0)[i]);
+    }
+    check(finite, "mono layout renders finite audio");
+  }
+
+  std::printf("-----------------------------\n");
+  std::printf("%s\n", failures == 0 ? "PASS" : "FAIL");
+  return failures == 0 ? 0 : 1;
+}

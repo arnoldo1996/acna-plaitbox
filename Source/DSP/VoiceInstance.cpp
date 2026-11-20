@@ -227,10 +227,16 @@ void VoiceInstance::render(float* interleaved,
   const float targetLevel =
       audioParams_.enabled ? std::max(0.0f, std::min(1.0f, audioParams_.level))
                            : 0.0f;
+  // Sustained (drone) voices bypass the Plaits low-pass gate, so nothing in the
+  // DSP closes them when the note ends. Apply a short mixer-level ramp instead:
+  // droning continues while the gate is open and fades out on note-off.
+  const bool sustained = audioParams_.gateMode == GateMode::Sustained;
+  const float gatedLevel =
+      (sustained && !gateOpen_.load(std::memory_order_acquire)) ? 0.0f : targetLevel;
   const float smoothing =
       1.0f - std::exp(-static_cast<float>(numFrames) /
                       (0.02f * static_cast<float>(sampleRate_)));
-  levelSmoothed_ += (targetLevel - levelSmoothed_) * smoothing;
+  levelSmoothed_ += (gatedLevel - levelSmoothed_) * smoothing;
 
   const float outSend = std::max(0.0f, std::min(1.0f, audioParams_.outSend));
   const float auxSend = std::max(0.0f, std::min(1.0f, audioParams_.auxSend));

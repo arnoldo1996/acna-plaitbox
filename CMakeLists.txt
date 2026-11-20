@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.22)
 project(AcnaPlaitbox
         VERSION 0.1.0
         DESCRIPTION "ACNA PLAITBOX - autonomous generative music workstation"
-        LANGUAGES CXX)
+        LANGUAGES C CXX)
 
 # ---------------------------------------------------------------------------
 # Global configuration
@@ -19,6 +19,8 @@ endif()
 
 option(ACNA_BUILD_TOOLS "Build offline DSP tools (renderers, benchmarks)" ON)
 option(ACNA_BUILD_TESTS "Build the test suite" ON)
+option(ACNA_BUILD_PLUGIN "Build the JUCE standalone app and VST3 plugin" ON)
+option(ACNA_BUILD_PLUGIN_SMOKE "Build the headless plugin smoke test" ON)
 
 add_library(acna_build_flags INTERFACE)
 target_compile_definitions(acna_build_flags INTERFACE
@@ -111,6 +113,94 @@ if(ACNA_BUILD_TOOLS)
   endif()
 endif()
 
+# ---------------------------------------------------------------------------
+# JUCE application / plugin targets
+#
+# JUCE is pinned and fetched at configure time rather than vendored: the source
+# is ~28 MB and would dominate the repository for no benefit. The hash makes
+# the download reproducible.
+# ---------------------------------------------------------------------------
+
+if(ACNA_BUILD_PLUGIN)
+  include(FetchContent)
+
+  FetchContent_Declare(JUCE
+    URL https://codeload.github.com/juce-framework/JUCE/zip/refs/tags/9.0.6
+    URL_HASH SHA256=08d5a79bb59c6a9a8856215ff0cb3465a14dec33406fde2e4404626b3efcab21
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+
+  set(JUCE_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+  set(JUCE_BUILD_EXTRAS OFF CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(JUCE)
+
+  set(ACNA_JUCE_DEFINITIONS
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_MODAL_LOOPS_PERMITTED=0
+    JUCE_DISPLAY_SPLASH_SCREEN=0
+    JUCE_REPORT_APP_USAGE=0
+    # No VST2 version of this plugin has ever existed, so VST3 does not need to
+    # advertise itself as a VST2 replacement (and JUCE warns loudly if it does).
+    JUCE_VST3_CAN_REPLACE_VST2=0)
+
+  juce_add_plugin(AcnaPlaitbox
+    COMPANY_NAME "ACNA"
+    BUNDLE_ID "com.acna.plaitbox"
+    PLUGIN_MANUFACTURER_CODE Acna
+    PLUGIN_CODE Plbx
+    PRODUCT_NAME "ACNA PLAITBOX"
+    DESCRIPTION "16-voice generative music workstation"
+    IS_SYNTH TRUE
+    NEEDS_MIDI_INPUT TRUE
+    NEEDS_MIDI_OUTPUT FALSE
+    IS_MIDI_EFFECT FALSE
+    EDITOR_WANTS_KEYBOARD_FOCUS TRUE
+    PLUGIN_CATEGORY "Instrument"
+    VST3_CATEGORIES "Instrument"
+    FORMATS VST3 Standalone
+    COPY_PLUGIN_AFTER_BUILD FALSE
+    MICROPHONE_PERMISSION_ENABLED FALSE)
+
+  target_sources(AcnaPlaitbox PRIVATE
+    Source/Plugin/PluginProcessor.cpp
+    Source/Plugin/PluginEditor.cpp)
+
+  target_link_libraries(AcnaPlaitbox PRIVATE
+    acna_core
+    juce::juce_audio_utils
+    juce::juce_audio_processors
+    juce::juce_dsp
+    juce::juce_gui_extra)
+
+  target_compile_definitions(AcnaPlaitbox PRIVATE ${ACNA_JUCE_DEFINITIONS})
+  if(MSVC)
+    target_compile_options(AcnaPlaitbox PRIVATE /utf-8)
+  endif()
+  target_include_directories(AcnaPlaitbox PRIVATE Source)
+  set_target_properties(AcnaPlaitbox PROPERTIES FOLDER "App")
+
+  # Headless verification of the plugin glue: instantiate the processor, render
+  # MIDI, and round-trip the state without opening a window.
+  if(ACNA_BUILD_PLUGIN_SMOKE)
+    juce_add_console_app(acna_plugin_smoke PRODUCT_NAME "ACNA PLAITBOX Smoke Test")
+    target_sources(acna_plugin_smoke PRIVATE
+      Tools/plugin_smoke/main.cpp
+      Source/Plugin/PluginProcessor.cpp
+      Source/Plugin/PluginEditor.cpp)
+    target_link_libraries(acna_plugin_smoke PRIVATE
+      acna_core
+      juce::juce_audio_utils
+      juce::juce_audio_processors
+      juce::juce_dsp
+      juce::juce_gui_extra)
+    target_compile_definitions(acna_plugin_smoke PRIVATE ${ACNA_JUCE_DEFINITIONS})
+    if(MSVC)
+      target_compile_options(acna_plugin_smoke PRIVATE /utf-8)
+    endif()
+    target_include_directories(acna_plugin_smoke PRIVATE Source Source/Plugin)
+  endif()
+endif()
+
 if(ACNA_BUILD_TESTS)
   enable_testing()
   add_executable(acna_dsp_tests Tests/dsp_tests.cpp)
@@ -121,5 +211,9 @@ if(ACNA_BUILD_TESTS)
     # 20 seconds of audio: exercises the event queue, parameter publishing and
     # voice churn on every CI run. Full soak runs are a manual step.
     add_test(NAME soak_short COMMAND acna_soak --seconds 20 --quiet)
+  endif()
+
+  if(TARGET acna_plugin_smoke)
+    add_test(NAME plugin_smoke COMMAND acna_plugin_smoke)
   endif()
 endif()

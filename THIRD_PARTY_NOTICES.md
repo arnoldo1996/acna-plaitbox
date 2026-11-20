@@ -24,6 +24,19 @@ texts are retained in the source tree.
 * Excluded: the nested `third_party/STM/CMSIS` vendor headers, which are only required for
   bare-metal builds. They are not used by, and not distributed with, this repository.
 
+## JUCE 9
+
+* Upstream: <https://github.com/juce-framework/JUCE>
+* Copyright Raw Material Software Limited
+* Licence: dual-licensed under AGPLv3 and the commercial JUCE licence
+* Fed at configure time by CMake (`FetchContent`, pinned to tag `9.0.6` with a SHA-256 check),
+  **not** vendored in this repository
+* Used for: the standalone application, the VST3 instrument, the editor, MIDI keyboard component and
+  plugin state management
+
+Shipping ACNA PLAITBOX as a closed-source product requires a commercial JUCE licence. Shipping it
+under AGPLv3 requires releasing the complete corresponding source under AGPLv3.
+
 ## MIT licence text
 
 ```

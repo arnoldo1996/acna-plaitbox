@@ -293,8 +293,38 @@ void testGateAndTail() {
   CHECK(manager.activeVoiceCount() == 0);
 }
 
-void testEventQueue() {
-  std::printf("lock-free event queue\n");
+void testSustainedVoiceStopsOnNoteOff() {
+  std::printf("sustained voice stops on note off\n");
+  acna::VoiceManager manager;
+  manager.prepare(48000.0);
+
+  acna::VoiceConfig config = manager.voice(0).config();
+  config.model = 0;  // virtual analogue
+  config.gateMode = acna::GateMode::Sustained;
+  config.level = 0.8f;
+  manager.voice(0).setConfig(config);
+
+  manager.voice(0).noteOn(57.0f, 1.0f, 0.0f);
+  std::vector<float> buffer(256 * 2, 0.0f);
+  manager.render(buffer.data(), 256, 2);
+  CHECK(manager.voice(0).active());
+
+  // Renders while the gate is open.
+  for (int i = 0; i < 20; ++i) {
+    manager.render(buffer.data(), 256, 2);
+  }
+  CHECK(manager.voice(0).peak() > 1.0e-3f);
+
+  // A drone must actually stop: the Plaits LPG is bypassed in this mode, so the
+  // voice layer owns the note-off ramp.
+  manager.voice(0).noteOff();
+  for (int i = 0; i < 200; ++i) {  // ~1.07 s, including the 200 ms silence hold
+    manager.render(buffer.data(), 256, 2);
+  }
+  CHECK(!manager.voice(0).active());
+}
+
+void testEventQueue() {  std::printf("lock-free event queue\n");
   acna::SpscQueue<int, 8> queue;
   CHECK(queue.empty());
   for (int i = 0; i < 8; ++i) {
@@ -430,6 +460,7 @@ int main() {
   testPitchAccuracy();
   testVoiceManagerMix();
   testGateAndTail();
+  testSustainedVoiceStopsOnNoteOff();
   testEventQueue();
   testParameterSnapshot();
   testWavWriter();

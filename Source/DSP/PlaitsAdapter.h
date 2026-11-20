@@ -86,6 +86,10 @@ class PlaitsAdapter {
   float internalOut(int64_t absoluteIndex) const;
   float internalAux(int64_t absoluteIndex) const;
 
+  // Band-limited resampling from the engine clock to the host rate.
+  void buildResampler();
+  void interpolate(int64_t index, float fraction, float* outValue, float* auxValue);
+
   // Upstream types are held by pointer because their definitions are kept out
   // of this header. The allocator is declared first so that the voice (which
   // borrows its scratch memory) is destroyed first.
@@ -109,6 +113,12 @@ class PlaitsAdapter {
   double hostSampleRate_ = kEngineSampleRate;
   double sourcePosition_ = 0.0;  // absolute position in engine samples
   double sourceIncrement_ = 1.0;
+
+  // Kaiser-windowed sinc kernel, stored per fractional phase. Rebuilt only in
+  // prepare() (never on the audio thread once running).
+  static constexpr int kResamplerTaps = 24;    // even: symmetric around the point
+  static constexpr int kResamplerPhases = 256; // fractional resolution
+  std::vector<float> kernel_;                  // (phases + 1) * taps
 
   int model_ = 0;
   GateMode gateMode_ = GateMode::Enveloped;

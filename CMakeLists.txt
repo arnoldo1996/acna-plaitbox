@@ -103,6 +103,12 @@ if(ACNA_BUILD_TOOLS)
 
   add_executable(acna_demo Tools/demo/main.cpp)
   target_link_libraries(acna_demo PRIVATE acna_core)
+
+  add_executable(acna_soak Tools/soak/main.cpp)
+  target_link_libraries(acna_soak PRIVATE acna_core)
+  if(WIN32)
+    target_link_libraries(acna_soak PRIVATE psapi)
+  endif()
 endif()
 
 if(ACNA_BUILD_TESTS)
@@ -110,4 +116,10 @@ if(ACNA_BUILD_TESTS)
   add_executable(acna_dsp_tests Tests/dsp_tests.cpp)
   target_link_libraries(acna_dsp_tests PRIVATE acna_core)
   add_test(NAME dsp_tests COMMAND acna_dsp_tests)
+
+  if(TARGET acna_soak)
+    # 20 seconds of audio: exercises the event queue, parameter publishing and
+    # voice churn on every CI run. Full soak runs are a manual step.
+    add_test(NAME soak_short COMMAND acna_soak --seconds 20 --quiet)
+  endif()
 endif()

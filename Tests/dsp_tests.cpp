@@ -10,8 +10,13 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include <atomic>
+
+#include "Core/ParameterPublisher.h"
+#include "Core/SpscQueue.h"
 #include "Core/Types.h"
 #include "Core/WavWriter.h"
 #include "DSP/PlaitsAdapter.h"
@@ -109,7 +114,10 @@ void testEveryModelRenders() {
     }
     CHECK(stats.finite);
     CHECK(stats.rms > 1.0e-4f);
-    CHECK(stats.peak < 1.5f);
+    // The float path keeps inter-sample peaks that the hardware DAC would have
+    // clipped, so a hot model may legitimately exceed unity. This bound only
+    // catches runaway feedback.
+    CHECK(stats.peak < 4.0f);
   }
 }
 
@@ -161,47 +169,47 @@ double goertzelEnergy(const std::vector<float>& x, double sampleRate, double fre
 
 void testPitchAccuracy() {
   std::printf("pitch accuracy (MIDI note -> Hz)\n");
-  constexpr double kSampleRate = 48000.0;
+  constexpr int kRates[] = {44100, 48000, 96000, 192000};
 
-  acna::PlaitsAdapter adapter;
-  adapter.prepare(kSampleRate);
-  adapter.setModel(0);  // virtual analogue: a stable, harmonic-rich reference
-  adapter.setGateMode(acna::GateMode::Sustained);
-  adapter.setPitch(69.0f);  // A4
-  adapter.setHarmonics(0.5f);
-  adapter.setTimbre(0.5f);
-  adapter.setMorph(0.5f);
-  adapter.setGate(true);
+  for (int rate : kRates) {
+    const double sampleRate = static_cast<double>(rate);
+    acna::PlaitsAdapter adapter;
+    adapter.prepare(sampleRate);
+    adapter.setModel(0);  // virtual analogue: a stable, harmonic-rich reference
+    adapter.setGateMode(acna::GateMode::Sustained);
+    adapter.setPitch(69.0f);  // A4
+    adapter.setHarmonics(0.5f);
+    adapter.setTimbre(0.5f);
+    adapter.setMorph(0.5f);
+    adapter.setGate(true);
 
-  constexpr int kFrames = 48000;
-  std::vector<float> out(kFrames, 0.0f);
-  std::vector<float> aux(kFrames, 0.0f);
-  adapter.render(out.data(), aux.data(), kFrames);
+    const int frames = rate;
+    std::vector<float> out(static_cast<size_t>(frames), 0.0f);
+    std::vector<float> aux(static_cast<size_t>(frames), 0.0f);
+    adapter.render(out.data(), aux.data(), frames);
 
-  // Analyse the second half to avoid the attack transient.
-  std::vector<float> window(out.begin() + kFrames / 2, out.end());
+    // Analyse the second half to avoid the attack transient.
+    std::vector<float> window(out.begin() + frames / 2, out.end());
 
-  // Upstream derives pitch from kCorrectedSampleRate (47872.34 Hz). The adapter
-  // plays the engine back at that rate so A4 lands on 440 Hz rather than 4.6
-  // cents sharp.
-  double bestFreq = 0.0;
-  double bestEnergy = -1.0;
-  for (double f = 400.0; f <= 480.0; f += 0.25) {
-    const double e = goertzelEnergy(window, kSampleRate, f);
-    if (e > bestEnergy) {
-      bestEnergy = e;
-      bestFreq = f;
+    double bestFreq = 0.0;
+    double bestEnergy = -1.0;
+    for (double f = 400.0; f <= 480.0; f += 0.25) {
+      const double e = goertzelEnergy(window, sampleRate, f);
+      if (e > bestEnergy) {
+        bestEnergy = e;
+        bestFreq = f;
+      }
     }
+
+    const double fundamental = goertzelEnergy(window, sampleRate, bestFreq);
+    const double half = goertzelEnergy(window, sampleRate, bestFreq * 0.5);
+    const double octave = goertzelEnergy(window, sampleRate, bestFreq * 2.0);
+
+    std::printf("  %6d Hz host: fundamental %.2f Hz\n", rate, bestFreq);
+    CHECK(std::fabs(bestFreq - 440.0) < 2.0);
+    CHECK(fundamental > half);
+    CHECK(fundamental > octave);
   }
-
-  const double fundamental = goertzelEnergy(window, kSampleRate, bestFreq);
-  const double half = goertzelEnergy(window, kSampleRate, bestFreq * 0.5);
-  const double octave = goertzelEnergy(window, kSampleRate, bestFreq * 2.0);
-
-  std::printf("  estimated fundamental: %.2f Hz (expected 440.0)\n", bestFreq);
-  CHECK(std::fabs(bestFreq - 440.0) < 2.0);
-  CHECK(fundamental > half);
-  CHECK(fundamental > octave);
 }
 
 void testVoiceManagerMix() {  std::printf("16-voice manager\n");
@@ -222,6 +230,8 @@ void testVoiceManagerMix() {  std::printf("16-voice manager\n");
   }
 
   std::vector<float> buffer(static_cast<size_t>(kBlock) * 2, 0.0f);
+  // Note events are queued; the audio thread picks them up on the next block.
+  manager.render(buffer.data(), kBlock, 2);
   CHECK(manager.activeVoiceCount() == acna::kMaxVoices);
 
   float peak = 0.0f;
@@ -271,9 +281,11 @@ void testGateAndTail() {
   config.model = 13;  // bass drum: short, self-enveloping
   manager.voice(0).setConfig(config);
   manager.voice(0).noteOn(40.0f, 1.0f, 0.05f);
-  CHECK(manager.voice(0).active());
 
   std::vector<float> buffer(256 * 2, 0.0f);
+  manager.render(buffer.data(), 256, 2);
+  CHECK(manager.voice(0).active());
+
   for (int i = 0; i < 400; ++i) {  // ~2.1 s
     manager.render(buffer.data(), 256, 2);
   }
@@ -281,8 +293,99 @@ void testGateAndTail() {
   CHECK(manager.activeVoiceCount() == 0);
 }
 
-void testWavWriter() {
-  std::printf("wav writer\n");
+void testEventQueue() {
+  std::printf("lock-free event queue\n");
+  acna::SpscQueue<int, 8> queue;
+  CHECK(queue.empty());
+  for (int i = 0; i < 8; ++i) {
+    CHECK(queue.push(i));
+  }
+  CHECK(!queue.push(99));  // full: pushes must fail rather than block
+  int value = -1;
+  for (int i = 0; i < 8; ++i) {
+    CHECK(queue.pop(&value));
+    CHECK(value == i);
+  }
+  CHECK(!queue.pop(&value));
+  // Wrap-around behaviour over many cycles.
+  for (int i = 0; i < 1000; ++i) {
+    CHECK(queue.push(i));
+    CHECK(queue.pop(&value));
+    CHECK(value == i);
+  }
+
+  // A full voice queue must count drops instead of stalling.
+  acna::VoiceInstance voice;
+  voice.prepare(48000.0);
+  int pushed = 0;
+  for (int i = 0; i < 200; ++i) {
+    if (voice.noteOn(60.0f, 1.0f, 0.1f)) {
+      ++pushed;
+    }
+  }
+  CHECK(pushed == static_cast<int>(acna::VoiceInstance::kEventCapacity));
+  CHECK(voice.droppedEvents() == 200u - acna::VoiceInstance::kEventCapacity);
+}
+
+void testParameterSnapshot() {
+  std::printf("parameter snapshot (seqlock)\n");
+  acna::ParameterPublisher publisher;
+  acna::DspParameters parameters;
+  parameters.level = 0.25f;
+  parameters.timbre = 0.25f;
+  publisher.store(parameters);
+
+  acna::DspParameters cached;
+  acna::DspParameters loaded = publisher.load(&cached);
+  CHECK(loaded.level == 0.25f);
+  CHECK(loaded.timbre == 0.25f);
+
+  // Cross-thread coherence: level and timbre are written as a pair, so a reader
+  // must never observe a torn combination.
+  std::atomic<bool> go{false};
+  std::atomic<bool> stop{false};
+  std::atomic<int> torn{0};
+  std::atomic<int> reads{0};
+
+  std::thread writer([&]() {
+    while (!go.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    acna::DspParameters p;
+    for (int i = 0; i < 200000; ++i) {
+      const float v = static_cast<float>(i % 2);
+      p.level = v;
+      p.timbre = v;
+      publisher.store(p);
+    }
+    stop.store(true, std::memory_order_release);
+  });
+
+  std::thread reader([&]() {
+    acna::DspParameters local;
+    local.level = 0.0f;  // coherent value for the retry-exhausted fallback
+    local.timbre = 0.0f;
+    while (!go.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    while (!stop.load(std::memory_order_acquire)) {
+      const acna::DspParameters p = publisher.load(&local);
+      if (p.level != p.timbre) {
+        torn.fetch_add(1, std::memory_order_relaxed);
+      }
+      reads.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+
+  go.store(true, std::memory_order_release);
+  writer.join();
+  reader.join();
+  std::printf("  %d snapshots read, %d torn\n", reads.load(), torn.load());
+  CHECK(reads.load() > 0);
+  CHECK(torn.load() == 0);
+}
+
+void testWavWriter() {  std::printf("wav writer\n");
   const fs::path dir = fs::temp_directory_path() / "acna_plaits_tests";
   std::error_code ec;
   fs::create_directories(dir, ec);
@@ -327,6 +430,8 @@ int main() {
   testPitchAccuracy();
   testVoiceManagerMix();
   testGateAndTail();
+  testEventQueue();
+  testParameterSnapshot();
   testWavWriter();
 
   std::printf("-----------------------\n");

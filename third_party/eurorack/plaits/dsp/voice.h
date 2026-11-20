@@ -114,6 +114,56 @@ class ChannelPostProcessor {
       }
     }
   }
+
+  // ACNA PLAITBOX addition: float-output variant. Same gain structure as the
+  // 16-bit path, without the final quantisation. Used by the desktop engine so
+  // that voices can be summed and processed at full float precision.
+  void ProcessFloat(
+      float gain,
+      bool bypass_lpg,
+      float low_pass_gate_gain,
+      float low_pass_gate_frequency,
+      float low_pass_gate_hf_bleed,
+      float* in,
+      float* out,
+      size_t size,
+      size_t stride) {
+    if (gain < 0.0f) {
+      limiter_.Process(-gain, in, size);
+    }
+    const float post_gain = (gain < 0.0f ? 1.0f : gain) * -32767.0f;
+    if (!bypass_lpg) {
+      lpg_.ProcessFloat(
+          post_gain * low_pass_gate_gain,
+          low_pass_gate_frequency,
+          low_pass_gate_hf_bleed,
+          in,
+          out,
+          size,
+          stride);
+    } else {
+      while (size--) {
+        *out = *in++ * post_gain * (-1.0f / 32767.0f);
+        out += stride;
+      }
+    }
+  }
+
+  // Overload used by the templated voice renderer: selects the float path by
+  // argument type.
+  void Process(
+      float gain,
+      bool bypass_lpg,
+      float low_pass_gate_gain,
+      float low_pass_gate_frequency,
+      float low_pass_gate_hf_bleed,
+      float* in,
+      float* out,
+      size_t size,
+      size_t stride) {
+    ProcessFloat(gain, bypass_lpg, low_pass_gate_gain, low_pass_gate_frequency,
+                 low_pass_gate_hf_bleed, in, out, size, stride);
+  }
   
  private:
   stmlib::Limiter limiter_;
@@ -165,7 +215,13 @@ class Voice {
     short out;
     short aux;
   };
-  
+
+  // ACNA PLAITBOX addition: float frame output, 1.0 == full scale.
+  struct FloatFrame {
+    float out;
+    float aux;
+  };
+
   void Init(stmlib::BufferAllocator* allocator);
   void ReloadUserData() {
     reload_user_data_ = true;
@@ -175,10 +231,26 @@ class Voice {
       const Modulations& modulations,
       Frame* frames,
       size_t size);
+
+  // ACNA PLAITBOX addition: renders without the 16-bit quantisation of the
+  // hardware DAC path. Identical synthesis and envelope behaviour.
+  void RenderFloat(
+      const Patch& patch,
+      const Modulations& modulations,
+      FloatFrame* frames,
+      size_t size);
+
   inline int active_engine() const { return previous_engine_index_; }
-    
+     
  private:
   void ComputeDecayParameters(const Patch& settings);
+
+  template <typename FrameT>
+  void RenderImpl(
+      const Patch& patch,
+      const Modulations& modulations,
+      FrameT* frames,
+      size_t size);
   
   inline float ApplyModulations(
       float base_value,

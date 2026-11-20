@@ -17,6 +17,11 @@ float panGain(float pan, bool right) {
 VoiceManager::VoiceManager() {
   voices_.reserve(kMaxVoices);
   for (int i = 0; i < kMaxVoices; ++i) {
+    muted_[i].store(false);
+    soloed_[i].store(false);
+  }
+
+  for (int i = 0; i < kMaxVoices; ++i) {
     auto voice = std::make_unique<VoiceInstance>();
     VoiceConfig config;
     config.id = i;
@@ -24,8 +29,6 @@ VoiceManager::VoiceManager() {
     voice->setConfig(config);
     voices_.push_back(std::move(voice));
   }
-  muted_.assign(voices_.size(), false);
-  soloed_.assign(voices_.size(), false);
 }
 
 void VoiceManager::prepare(double sampleRate) {
@@ -33,14 +36,14 @@ void VoiceManager::prepare(double sampleRate) {
   for (auto& voice : voices_) {
     voice->prepare(sampleRate_);
   }
-  peak_ = 0.0f;
+  peak_.store(0.0f, std::memory_order_relaxed);
 }
 
 void VoiceManager::reset() {
   for (auto& voice : voices_) {
     voice->reset();
   }
-  peak_ = 0.0f;
+  peak_.store(0.0f, std::memory_order_relaxed);
 }
 
 VoiceInstance& VoiceManager::voice(int index) {
@@ -56,14 +59,14 @@ const VoiceInstance& VoiceManager::voice(int index) const {
 }
 
 void VoiceManager::setMute(int index, bool muted) {
-  if (index >= 0 && index < static_cast<int>(muted_.size())) {
-    muted_[static_cast<size_t>(index)] = muted;
+  if (index >= 0 && index < static_cast<int>(kMaxVoices)) {
+    muted_[static_cast<size_t>(index)].store(muted, std::memory_order_release);
   }
 }
 
 void VoiceManager::setSolo(int index, bool soloed) {
-  if (index >= 0 && index < static_cast<int>(soloed_.size())) {
-    soloed_[static_cast<size_t>(index)] = soloed;
+  if (index >= 0 && index < static_cast<int>(kMaxVoices)) {
+    soloed_[static_cast<size_t>(index)].store(soloed, std::memory_order_release);
   }
 }
 
@@ -72,14 +75,14 @@ bool VoiceManager::isAudible(int index) const {
     return false;
   }
   bool anySolo = false;
-  for (bool s : soloed_) {
-    anySolo = anySolo || s;
+  for (const auto& s : soloed_) {
+    anySolo = anySolo || s.load(std::memory_order_acquire);
   }
   const size_t i = static_cast<size_t>(index);
-  if (muted_[i]) {
+  if (muted_[i].load(std::memory_order_acquire)) {
     return false;
   }
-  return anySolo ? soloed_[i] : true;
+  return anySolo ? soloed_[i].load(std::memory_order_acquire) : true;
 }
 
 void VoiceManager::render(float* interleaved, int numFrames, int numChannels) {
@@ -93,16 +96,17 @@ void VoiceManager::render(float* interleaved, int numFrames, int numChannels) {
   float blockPeak = 0.0f;
   for (int i = 0; i < static_cast<int>(voices_.size()); ++i) {
     VoiceInstance& v = *voices_[static_cast<size_t>(i)];
-    if (!v.active()) {
-      continue;
-    }
+    // Voices must still render when silent-but-active so that queued events are
+    // consumed and tails are tracked. Inactive voices are cheap: the instance
+    // returns immediately after draining its queue.
     const bool audible = isAudible(i);
-    const float left = panGain(v.config().pan, false) * (audible ? 1.0f : 0.0f);
-    const float right = panGain(v.config().pan, true) * (audible ? 1.0f : 0.0f);
+    const float pan = v.currentPan();
+    const float left = panGain(pan, false) * (audible ? 1.0f : 0.0f);
+    const float right = panGain(pan, true) * (audible ? 1.0f : 0.0f);
     v.render(interleaved, numFrames, numChannels, left, right);
     blockPeak = std::max(blockPeak, v.peak());
   }
-  peak_ = blockPeak;
+  peak_.store(blockPeak, std::memory_order_relaxed);
 }
 
 int VoiceManager::activeVoiceCount() const {

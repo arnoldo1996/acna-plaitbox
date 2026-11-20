@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <vector>
 
@@ -30,18 +31,18 @@ class VoiceManager {
   void setSolo(int index, bool soloed);
   bool isAudible(int index) const;
 
-  // Renders the full mix into `interleaved` (overwrites it).
+  // Renders the full mix into `interleaved` (overwrites it). Audio thread only.
   void render(float* interleaved, int numFrames, int numChannels);
 
   int activeVoiceCount() const;
-  float peak() const { return peak_; }
+  float peak() const { return peak_.load(std::memory_order_relaxed); }
 
  private:
   std::vector<std::unique_ptr<VoiceInstance>> voices_;
-  std::vector<bool> muted_;
-  std::vector<bool> soloed_;
+  std::atomic<bool> muted_[kMaxVoices];
+  std::atomic<bool> soloed_[kMaxVoices];
   double sampleRate_ = 48000.0;
-  float peak_ = 0.0f;
+  std::atomic<float> peak_{0.0f};
 };
 
 }  // namespace acna

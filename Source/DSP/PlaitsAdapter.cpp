@@ -42,6 +42,7 @@ PlaitsAdapter::PlaitsAdapter()
 
   modulations_->trigger_patched = true;
 
+  buildResampler();
   voice_->Init(allocator_.get());
 }
 
@@ -50,7 +51,115 @@ PlaitsAdapter::~PlaitsAdapter() = default;
 void PlaitsAdapter::prepare(double hostSampleRate) {
   hostSampleRate_ = std::max(8000.0, std::min(384000.0, hostSampleRate));
   sourceIncrement_ = kEngineClockRate / hostSampleRate_;
+  buildResampler();
   reset();
+}
+
+namespace {
+
+// Zeroth-order modified Bessel function of the first kind, used by the Kaiser
+// window. Power series is sufficient for the beta values used here.
+double besselI0(double x) {
+  double sum = 1.0;
+  double term = 1.0;
+  const double halfX = 0.5 * x;
+  for (int k = 1; k < 32; ++k) {
+    term *= (halfX / k) * (halfX / k);
+    sum += term;
+    if (term < 1.0e-12 * sum) {
+      break;
+    }
+  }
+  return sum;
+}
+
+double sinc(double x) {
+  if (std::fabs(x) < 1.0e-9) {
+    return 1.0;
+  }
+  const double pix = 3.14159265358979323846 * x;
+  return std::sin(pix) / pix;
+}
+
+}  // namespace
+
+void PlaitsAdapter::buildResampler() {
+  constexpr int kTaps = kResamplerTaps;
+  constexpr int kPhases = kResamplerPhases;
+  constexpr double kKaiserBeta = 7.0;
+  constexpr double kPassband = 0.92;  // fraction of the critical Nyquist
+
+  // When the host rate is below the engine clock the engine must be band
+  // limited to the *output* Nyquist frequency, otherwise resampling would fold
+  // high partials back into the audible band.
+  const double ratio = sourceIncrement_;
+  const double cutoff = 0.5 * kPassband * (ratio > 1.0 ? 1.0 / ratio : 1.0);
+  const double halfWidth = 0.5 * static_cast<double>(kTaps);
+
+  kernel_.assign(static_cast<size_t>(kPhases + 1) * kTaps, 0.0f);
+
+  for (int phase = 0; phase <= kPhases; ++phase) {
+    const double fraction = static_cast<double>(phase) / kPhases;
+    float* row = &kernel_[static_cast<size_t>(phase) * kTaps];
+    double sum = 0.0;
+
+    for (int tap = 0; tap < kTaps; ++tap) {
+      // Distance in engine samples between the interpolation point and the
+      // sample this tap reads. Tap 0 is the oldest sample in the window.
+      const double distance =
+          fraction - static_cast<double>(tap - (kTaps / 2 - 1));
+      const double windowArg = distance / halfWidth;
+      double h = 0.0;
+      if (std::fabs(windowArg) < 1.0) {
+        const double window =
+            besselI0(kKaiserBeta * std::sqrt(1.0 - windowArg * windowArg)) /
+            besselI0(kKaiserBeta);
+        h = 2.0 * cutoff * sinc(2.0 * cutoff * distance) * window;
+      }
+      row[tap] = static_cast<float>(h);
+      sum += h;
+    }
+
+    // Normalise each phase to unity DC gain.
+    if (std::fabs(sum) > 1.0e-9) {
+      const float scale = static_cast<float>(1.0 / sum);
+      for (int tap = 0; tap < kTaps; ++tap) {
+        row[tap] *= scale;
+      }
+    }
+  }
+}
+
+void PlaitsAdapter::interpolate(int64_t index,
+                                float fraction,
+                                float* outValue,
+                                float* auxValue) {
+  constexpr int kTaps = kResamplerTaps;
+  constexpr int kPhases = kResamplerPhases;
+  constexpr int kHalf = kTaps / 2;
+
+  const float phasePosition =
+      std::max(0.0f, std::min(1.0f, fraction)) * static_cast<float>(kPhases);
+  const int phase = std::min(kPhases, static_cast<int>(phasePosition));
+  const float phaseFraction =
+      phasePosition - static_cast<float>(phase);
+  const int phaseNext = std::min(kPhases, phase + 1);
+
+  const float* a = &kernel_[static_cast<size_t>(phase) * kTaps];
+  const float* b = &kernel_[static_cast<size_t>(phaseNext) * kTaps];
+
+  const int64_t first = index - (kHalf - 1);
+  float sumOut = 0.0f;
+  float sumAux = 0.0f;
+  for (int tap = 0; tap < kTaps; ++tap) {
+    const float coefficient = a[tap] + (b[tap] - a[tap]) * phaseFraction;
+    const float s = internalOut(first + tap);
+    const float sAux = internalAux(first + tap);
+    sumOut += coefficient * s;
+    sumAux += coefficient * sAux;
+  }
+  *outValue = sumOut;
+  *auxValue = sumAux;
 }
 
 void PlaitsAdapter::reset() {
@@ -114,19 +223,15 @@ void PlaitsAdapter::renderEngineBlock() {
   // coefficients in voice.cc are expressed per block of this size, so using it
   // keeps decay and LPG timing faithful to the instrument.
   constexpr int kBlock = static_cast<int>(plaits::kBlockSize);
-  plaits::Voice::Frame frames[kBlock];
+  plaits::Voice::FloatFrame frames[kBlock];
 
-  voice_->Render(*patch_, *modulations_, frames, kBlock);
+  voice_->RenderFloat(*patch_, *modulations_, frames, kBlock);
 
   constexpr int64_t kMask = kRingSize - 1;
   for (int i = 0; i < kBlock; ++i) {
     const int64_t slot = (nextInternalIndex_ + i) & kMask;
-    // The upstream voice produces signed 16-bit frames. Scaling by 1/32768
-    // gives a nominal [-1, 1] float signal.
-    ringOut_[static_cast<size_t>(slot)] =
-        static_cast<float>(frames[i].out) * (1.0f / 32768.0f);
-    ringAux_[static_cast<size_t>(slot)] =
-        static_cast<float>(frames[i].aux) * (1.0f / 32768.0f);
+    ringOut_[static_cast<size_t>(slot)] = frames[i].out;
+    ringAux_[static_cast<size_t>(slot)] = frames[i].aux;
   }
   nextInternalIndex_ += kBlock;
 }
@@ -154,21 +259,22 @@ void PlaitsAdapter::render(float* out, float* aux, int numFrames) {
     return;
   }
 
+  constexpr int kHalf = kResamplerTaps / 2;
+
   for (int i = 0; i < numFrames; ++i) {
     const int64_t index = static_cast<int64_t>(sourcePosition_);
     const float fraction =
         static_cast<float>(sourcePosition_ - static_cast<double>(index));
 
-    ensureInternalSample(index + 1);
+    ensureInternalSample(index + kHalf);
 
-    const float outA = internalOut(index);
-    const float outB = internalOut(index + 1);
-    const float auxA = internalAux(index);
-    const float auxB = internalAux(index + 1);
+    float sampleOut = 0.0f;
+    float sampleAux = 0.0f;
+    interpolate(index, fraction, &sampleOut, &sampleAux);
 
-    out[i] = outA + (outB - outA) * fraction;
+    out[i] = sampleOut;
     if (aux != nullptr) {
-      aux[i] = auxA + (auxB - auxA) * fraction;
+      aux[i] = sampleAux;
     }
 
     sourcePosition_ += sourceIncrement_;

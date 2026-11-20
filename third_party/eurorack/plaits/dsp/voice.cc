@@ -92,6 +92,24 @@ void Voice::Render(
     const Modulations& modulations,
     Frame* frames,
     size_t size) {
+  RenderImpl(patch, modulations, frames, size);
+}
+
+// ACNA PLAITBOX addition: float-output render used by the desktop engine.
+void Voice::RenderFloat(
+    const Patch& patch,
+    const Modulations& modulations,
+    FloatFrame* frames,
+    size_t size) {
+  RenderImpl(patch, modulations, frames, size);
+}
+
+template <typename FrameT>
+void Voice::RenderImpl(
+    const Patch& patch,
+    const Modulations& modulations,
+    FrameT* frames,
+    size_t size) {
   // Trigger, LPG, internal envelope.
       
   // Delay trigger by 1ms to deal with sequencers or MIDI interfaces whose

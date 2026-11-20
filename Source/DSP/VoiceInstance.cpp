@@ -16,30 +16,66 @@ float panGain(float pan, bool right) {
   return right ? std::sin(angle) : std::cos(angle);
 }
 
+bool differs(const DspParameters& a, const DspParameters& b) {
+  return a.model != b.model || a.gateMode != b.gateMode ||
+         a.enabled != b.enabled || a.harmonics != b.harmonics ||
+         a.timbre != b.timbre || a.morph != b.morph || a.decay != b.decay ||
+         a.lpgColour != b.lpgColour || a.level != b.level || a.pan != b.pan ||
+         a.outSend != b.outSend || a.auxSend != b.auxSend;
+}
+
+DspParameters fromConfig(const VoiceConfig& config) {
+  DspParameters p;
+  p.model = config.model;
+  p.gateMode = config.gateMode;
+  p.enabled = config.enabled;
+  p.harmonics = config.harmonics;
+  p.timbre = config.timbre;
+  p.morph = config.morph;
+  p.decay = config.decay;
+  p.lpgColour = config.lpgColour;
+  p.level = config.level;
+  p.pan = config.pan;
+  p.outSend = config.outSend;
+  p.auxSend = config.auxSend;
+  return p;
+}
+
 }  // namespace
 
 VoiceInstance::VoiceInstance() {
-  applyConfig();
+  config_.id = 0;
+  publisher_.store(fromConfig(config_));
+
+  // The DSP object is usable (at its default rate) before prepare(); publish an
+  // initial snapshot so that the first render has well-defined parameters.
+  audioParams_ = fromConfig(config_);
+  applyToDsp(audioParams_);
+  lastApplied_ = audioParams_;
+  paramsValid_ = true;
 }
 
 void VoiceInstance::prepare(double sampleRate) {
   sampleRate_ = sampleRate > 0.0 ? sampleRate : 48000.0;
-  outBuffer_.assign(4096, 0.0f);
-  auxBuffer_.assign(4096, 0.0f);
+  outBuffer_.assign(8192, 0.0f);
+  auxBuffer_.assign(8192, 0.0f);
   dsp_.prepare(sampleRate_);
-  applyConfig();
   reset();
 }
 
 void VoiceInstance::reset() {
   dsp_.reset();
-  gateOpen_ = false;
-  active_ = false;
+  VoiceEvent event;
+  while (events_.pop(&event)) {
+  }
+  gateOpen_.store(false, std::memory_order_release);
+  active_.store(false, std::memory_order_release);
+  peak_.store(0.0f, std::memory_order_relaxed);
   gateRemaining_ = 0;
   idleSamples_ = 0;
   levelSmoothed_ = 0.0f;
-  peak_ = 0.0f;
   samplesSinceStart_ = 0;
+  paramsValid_ = false;
 }
 
 void VoiceInstance::setConfig(const VoiceConfig& config) {
@@ -48,52 +84,102 @@ void VoiceInstance::setConfig(const VoiceConfig& config) {
 }
 
 void VoiceInstance::applyConfig() {
-  dsp_.setModel(config_.model);
-  dsp_.setGateMode(config_.gateMode);
-  dsp_.setPitch(config_.pitch);
-  dsp_.setHarmonics(config_.harmonics);
-  dsp_.setTimbre(config_.timbre);
-  dsp_.setMorph(config_.morph);
-  dsp_.setDecay(config_.decay);
-  dsp_.setLpgColour(config_.lpgColour);
+  publisher_.store(fromConfig(config_));
 }
 
-void VoiceInstance::noteOn(float midiNote, float velocity, float durationSeconds) {
-  config_.pitch = midiNote;
-  dsp_.setPitch(midiNote);
-  velocityGain_ = 0.1f + 0.9f * std::max(0.0f, std::min(1.0f, velocity));
-
-  dsp_.setGate(true);
-  gateOpen_ = true;
-  active_ = true;
-  idleSamples_ = 0;
-  samplesSinceStart_ = 0;
-
-  if (config_.gateMode == GateMode::Sustained) {
-    gateRemaining_ = -1;
-  } else if (durationSeconds > 0.0f) {
-    const float seconds = std::max(durationSeconds, kMinGateSeconds);
-    gateRemaining_ = std::max(1, static_cast<int>(seconds * sampleRate_));
-  } else {
-    gateRemaining_ = -1;
+bool VoiceInstance::noteOn(float midiNote,
+                           float velocity,
+                           float durationSeconds) {
+  VoiceEvent event;
+  event.type = VoiceEvent::Type::NoteOn;
+  event.note = midiNote;
+  event.velocity = velocity;
+  event.duration = durationSeconds;
+  if (!events_.push(event)) {
+    droppedEvents_.fetch_add(1, std::memory_order_relaxed);
+    return false;
   }
+  return true;
 }
 
-void VoiceInstance::noteOff() {
-  if (!gateOpen_) {
-    return;
+bool VoiceInstance::noteOff() {
+  VoiceEvent event;
+  event.type = VoiceEvent::Type::NoteOff;
+  if (!events_.push(event)) {
+    droppedEvents_.fetch_add(1, std::memory_order_relaxed);
+    return false;
   }
-  dsp_.setGate(false);
-  gateOpen_ = false;
-  gateRemaining_ = 0;
-  idleSamples_ = 0;
+  return true;
+}
+
+bool VoiceInstance::allNotesOff() {
+  VoiceEvent event;
+  event.type = VoiceEvent::Type::AllNotesOff;
+  if (!events_.push(event)) {
+    droppedEvents_.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  return true;
 }
 
 VoiceStatus VoiceInstance::status() const {
   VoiceStatus s;
-  s.active = active_;
-  s.peak = peak_;
+  s.active = active();
+  s.peak = peak();
   return s;
+}
+
+void VoiceInstance::applyToDsp(const DspParameters& parameters) {
+  dsp_.setModel(parameters.model);
+  dsp_.setGateMode(parameters.gateMode);
+  dsp_.setHarmonics(parameters.harmonics);
+  dsp_.setTimbre(parameters.timbre);
+  dsp_.setMorph(parameters.morph);
+  dsp_.setDecay(parameters.decay);
+  dsp_.setLpgColour(parameters.lpgColour);
+}
+
+void VoiceInstance::syncParameters() {
+  const DspParameters parameters = publisher_.load(&audioParams_);
+  if (!paramsValid_ || differs(parameters, lastApplied_)) {
+    applyToDsp(parameters);
+    lastApplied_ = parameters;
+    paramsValid_ = true;
+  }
+}
+
+void VoiceInstance::handleEvent(const VoiceEvent& event) {
+  switch (event.type) {
+    case VoiceEvent::Type::NoteOn: {
+      dsp_.setPitch(event.note);
+      velocityGain_ =
+          0.1f + 0.9f * std::max(0.0f, std::min(1.0f, event.velocity));
+
+      dsp_.setGate(true);
+      gateOpen_.store(true, std::memory_order_release);
+      active_.store(true, std::memory_order_release);
+      idleSamples_ = 0;
+      samplesSinceStart_ = 0;
+
+      if (audioParams_.gateMode == GateMode::Sustained) {
+        gateRemaining_ = -1;
+      } else if (event.duration > 0.0f) {
+        const float seconds = std::max(event.duration, kMinGateSeconds);
+        gateRemaining_ = std::max(1, static_cast<int>(seconds * sampleRate_));
+      } else {
+        gateRemaining_ = -1;
+      }
+      break;
+    }
+    case VoiceEvent::Type::NoteOff:
+    case VoiceEvent::Type::AllNotesOff: {
+      dsp_.setGate(false);
+      gateOpen_.store(false, std::memory_order_release);
+      gateRemaining_ = 0;
+      idleSamples_ = 0;
+      break;
+    }
+  }
 }
 
 void VoiceInstance::render(float* interleaved,
@@ -101,8 +187,21 @@ void VoiceInstance::render(float* interleaved,
                            int numChannels,
                            float gainLeft,
                            float gainRight) {
-  if (!active_ || numFrames <= 0) {
-    peak_ = 0.0f;
+  if (numFrames <= 0) {
+    return;
+  }
+
+  // ---- consume events ---------------------------------------------------
+  VoiceEvent event;
+  while (events_.pop(&event)) {
+    handleEvent(event);
+  }
+
+  // ---- adopt the latest parameter snapshot ------------------------------
+  syncParameters();
+
+  if (!active_.load(std::memory_order_acquire)) {
+    peak_.store(0.0f, std::memory_order_relaxed);
     return;
   }
 
@@ -117,7 +216,7 @@ void VoiceInstance::render(float* interleaved,
     if (gateRemaining_ <= 0) {
       gateRemaining_ = 0;
       dsp_.setGate(false);
-      gateOpen_ = false;
+      gateOpen_.store(false, std::memory_order_release);
     }
   }
   samplesSinceStart_ += numFrames;
@@ -126,16 +225,17 @@ void VoiceInstance::render(float* interleaved,
   dsp_.render(outBuffer_.data(), auxBuffer_.data(), numFrames);
 
   const float targetLevel =
-      config_.enabled ? std::max(0.0f, std::min(1.0f, config_.level)) : 0.0f;
+      audioParams_.enabled ? std::max(0.0f, std::min(1.0f, audioParams_.level))
+                           : 0.0f;
   const float smoothing =
       1.0f - std::exp(-static_cast<float>(numFrames) /
                       (0.02f * static_cast<float>(sampleRate_)));
   levelSmoothed_ += (targetLevel - levelSmoothed_) * smoothing;
 
-  const float outSend = std::max(0.0f, std::min(1.0f, config_.outSend));
-  const float auxSend = std::max(0.0f, std::min(1.0f, config_.auxSend));
-  const float left = panGain(config_.pan, false) * gainLeft;
-  const float right = panGain(config_.pan, true) * gainRight;
+  const float outSend = std::max(0.0f, std::min(1.0f, audioParams_.outSend));
+  const float auxSend = std::max(0.0f, std::min(1.0f, audioParams_.auxSend));
+  const float left = panGain(audioParams_.pan, false) * gainLeft;
+  const float right = panGain(audioParams_.pan, true) * gainRight;
 
   float blockPeak = 0.0f;
   for (int i = 0; i < numFrames; ++i) {
@@ -149,10 +249,10 @@ void VoiceInstance::render(float* interleaved,
     }
     blockPeak = std::max(blockPeak, std::fabs(mono));
   }
-  peak_ = blockPeak;
+  peak_.store(blockPeak, std::memory_order_relaxed);
 
   // ---- activity / tail handling ----------------------------------------
-  if (!gateOpen_) {
+  if (!gateOpen_.load(std::memory_order_acquire)) {
     if (blockPeak > kSilenceThreshold) {
       idleSamples_ = 0;
     } else {
@@ -163,8 +263,8 @@ void VoiceInstance::render(float* interleaved,
           samplesSinceStart_ >
           static_cast<int64_t>(kMaxTailSeconds * sampleRate_);
       if (silentLongEnough || tailExpired) {
-        active_ = false;
-        peak_ = 0.0f;
+        active_.store(false, std::memory_order_release);
+        peak_.store(0.0f, std::memory_order_relaxed);
       }
     }
   } else {

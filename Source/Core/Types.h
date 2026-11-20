@@ -16,10 +16,15 @@ constexpr int kMaxVoices = 16;
 // mapping between product model index and upstream engine slot.
 constexpr int kModelCount = 16;
 
-// The upstream DSP (plaits/dsp/dsp.h) is hard-coded to a 48 kHz engine clock,
-// including the reference pitch and every envelope time constant. The adapter
-// therefore always renders at this rate and resamples to the host rate.
+// The upstream DSP (plaits/dsp/dsp.h) is compiled for a 48 kHz engine clock,
+// including every envelope time constant. Its pitch reference, however, is
+// derived from the real I2S frame clock of the hardware,
+// kCorrectedSampleRate = 47872.34 Hz. Playing the engine samples back at that
+// rate reproduces hardware tuning; consuming them at 48000 would place every
+// voice 4.6 cents sharp. The adapter therefore renders 48 kHz-style blocks and
+// resamples from kEngineClockRate to the host rate.
 constexpr int kEngineSampleRate = 48000;
+constexpr double kEngineClockRate = 47872.34;
 
 enum class VoiceRole {
   Drone,

@@ -7,7 +7,7 @@ standalone / VST3 front ends described in the ACNA PLAITBOX technical specificat
 
 Current state: **M0 — technical foundation complete.** The portable Plaits DSP is integrated,
 wrapped in an ACNA-owned adapter, all 16 product synthesis models are verified to produce audio
-offline, and a 16-voice engine renders at roughly **22× realtime on one core at 48 kHz**.
+offline, and a 16-voice engine renders at roughly **17× realtime on one core at 48 kHz**.
 
 ---
 
@@ -23,7 +23,8 @@ offline, and a 16-voice engine renders at roughly **22× realtime on one core at
 | Offline WAV writer | Done |
 | `acna_render_models` — per-model audio verification with pass/fail | Done |
 | `acna_bench` — 16-voice realtime factor / CPU measurement | Done |
-| `acna_dsp_tests` — 144 headless checks running under CTest | Done |
+| `acna_demo` — reproducible 16-voice ensemble render | Done |
+| `acna_dsp_tests` — 147 headless checks running under CTest | Done |
 | JUCE standalone application | Next |
 | VST3 plugin target | Next |
 | Generative engine, Chronicle, export | Planned (M2–M5) |
@@ -63,29 +64,29 @@ All 16 models render audio with finite, in-range output:
 
 ```
 #   model              bank   slot       peak        rms  status
-0   Virtual Analogue   A         8     0.5513    0.13545  OK
-1   Waveshaping        A         9     0.3293    0.09797  OK
-2   FM                 A        10     0.5933    0.16055  OK
-3   Grain / Formant    A        11     0.4223    0.10201  OK
-4   Additive           A        12     0.7274    0.14613  OK
-5   Wavetable          A        13     0.4876    0.07886  OK
-6   Chord              A        14     0.6656    0.21048  OK
-7   Speech             A        15     0.6236    0.08012  OK
-8   Granular           B        16     0.4944    0.05247  OK
-9   Filtered Noise     B        17     0.7476    0.14334  OK
-10  Particle           B        18     0.4070    0.01955  OK
-11  String             B        19     0.3181    0.01967  OK
-12  Modal              B        20     0.7150    0.05721  OK
-13  Bass Drum          B        21     0.6856    0.10113  OK
-14  Snare Drum         B        22     0.4498    0.03806  OK
-15  Hi-hat             B        23     0.5274    0.04448  OK
+0   Virtual Analogue   A         8     0.5276    0.09685  OK
+1   Waveshaping        A         9     0.3290    0.07494  OK
+2   FM                 A        10     0.5816    0.12117  OK
+3   Grain / Formant    A        11     0.4094    0.07691  OK
+4   Additive           A        12     0.7151    0.10518  OK
+5   Wavetable          A        13     0.4521    0.05786  OK
+6   Chord              A        14     0.6579    0.15812  OK
+7   Speech             A        15     0.5323    0.05474  OK
+8   Granular           B        16     0.5393    0.04795  OK
+9   Filtered Noise     B        17     0.6072    0.10315  OK
+10  Particle           B        18     0.4065    0.02072  OK
+11  String             B        19     0.4114    0.02520  OK
+12  Modal              B        20     0.7150    0.05733  OK
+13  Bass Drum          B        21     0.6807    0.10118  OK
+14  Snare Drum         B        22     0.4542    0.03749  OK
+15  Hi-hat             B        23     0.5187    0.04350  OK
 ```
 
 16 voices, all models, continuous retriggering:
 
 ```
-Realtime factor  : 21.8x
-One core usage   : 4.6 %
+Realtime factor  : 17.3x
+One core usage   : 5.8 %
 ```
 
 That leaves substantial headroom for effects, modulation, capture and the generative engine.
@@ -115,7 +116,7 @@ acna-plaitbox/
 │   │   ├── ModelCatalog.cpp     Product model index -> upstream engine slot
 │   │   └── WavWriter.{h,cpp}    Dependency-free WAV writer (offline render / export)
 │   └── DSP/
-│       ├── PlaitsAdapter.{h,cpp}   One Plaits instance: params, gate, 48 kHz engine, resampling
+│       ├── PlaitsAdapter.{h,cpp}   One Plaits instance: params, gate, engine clock, resampling
 │       ├── VoiceInstance.{h,cpp}   Musical voice: note lifecycle, level/pan, tail retirement
 │       └── VoiceManager.{h,cpp}    16 voices, mix, mute/solo, activity reporting
 ├── Tools/
@@ -135,13 +136,19 @@ acna-plaitbox/
 
 These were discovered while porting the firmware DSP and are load-bearing decisions.
 
-### 1. The Plaits engine clock is fixed at 48 kHz
+### 1. The Plaits engine clock is not quite 48 kHz
 
-`plaits/dsp/dsp.h` hard-codes `kSampleRate = 48000` and derives the reference pitch from
-`kCorrectedSampleRate = 47872.34` (the hardware I²S clock). Envelope times and the LPG depend on it.
-The adapter therefore **always renders at 48 kHz** and resamples to the host rate with linear
-interpolation. Consequence: at 96/192 kHz the engine costs proportionally more CPU, and the
-resampler is the first thing to upgrade (polyphase / JUCE `LagrangeInterpolator`) before release.
+`plaits/dsp/dsp.h` compiles the engine for 48 kHz (`kSampleRate`), but its pitch reference is derived
+from the hardware's real I²S frame clock, `kCorrectedSampleRate = 47872.34 Hz`. Consuming engine
+samples at 48000 therefore puts every voice **4.6 cents sharp** — a defect a mastering engineer would
+hear immediately.
+
+The adapter renders 12-sample control blocks (the hardware's `kBlockSize`, which envelope timing is
+calibrated for) and resamples from **47872.34 Hz** to the host rate. A4 measures 440.00 Hz, and the
+tuning is covered by a Goertzel-based regression test.
+
+Consequence: at 96/192 kHz the engine costs proportionally more CPU, and the resampler is the first
+thing to upgrade (polyphase / JUCE `LagrangeInterpolator`) before release.
 
 ### 2. Sixteen voices are sixteen full synthesis instances
 

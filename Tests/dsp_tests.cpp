@@ -142,8 +142,69 @@ void testHostSampleRates() {
   }
 }
 
-void testVoiceManagerMix() {
-  std::printf("16-voice manager\n");
+// Relative energy at a given frequency (Goertzel). Used to verify that the
+// adapter's MIDI-note mapping reaches the engine correctly: the engine runs at
+// its own 47872.34 Hz corrected clock, so an error here would silently detune
+// every voice.
+double goertzelEnergy(const std::vector<float>& x, double sampleRate, double freq) {
+  const double w = 2.0 * 3.14159265358979323846 * freq / sampleRate;
+  const double coeff = 2.0 * std::cos(w);
+  double s1 = 0.0;
+  double s2 = 0.0;
+  for (float v : x) {
+    const double s0 = static_cast<double>(v) + coeff * s1 - s2;
+    s2 = s1;
+    s1 = s0;
+  }
+  return s1 * s1 + s2 * s2 - coeff * s1 * s2;
+}
+
+void testPitchAccuracy() {
+  std::printf("pitch accuracy (MIDI note -> Hz)\n");
+  constexpr double kSampleRate = 48000.0;
+
+  acna::PlaitsAdapter adapter;
+  adapter.prepare(kSampleRate);
+  adapter.setModel(0);  // virtual analogue: a stable, harmonic-rich reference
+  adapter.setGateMode(acna::GateMode::Sustained);
+  adapter.setPitch(69.0f);  // A4
+  adapter.setHarmonics(0.5f);
+  adapter.setTimbre(0.5f);
+  adapter.setMorph(0.5f);
+  adapter.setGate(true);
+
+  constexpr int kFrames = 48000;
+  std::vector<float> out(kFrames, 0.0f);
+  std::vector<float> aux(kFrames, 0.0f);
+  adapter.render(out.data(), aux.data(), kFrames);
+
+  // Analyse the second half to avoid the attack transient.
+  std::vector<float> window(out.begin() + kFrames / 2, out.end());
+
+  // Upstream derives pitch from kCorrectedSampleRate (47872.34 Hz). The adapter
+  // plays the engine back at that rate so A4 lands on 440 Hz rather than 4.6
+  // cents sharp.
+  double bestFreq = 0.0;
+  double bestEnergy = -1.0;
+  for (double f = 400.0; f <= 480.0; f += 0.25) {
+    const double e = goertzelEnergy(window, kSampleRate, f);
+    if (e > bestEnergy) {
+      bestEnergy = e;
+      bestFreq = f;
+    }
+  }
+
+  const double fundamental = goertzelEnergy(window, kSampleRate, bestFreq);
+  const double half = goertzelEnergy(window, kSampleRate, bestFreq * 0.5);
+  const double octave = goertzelEnergy(window, kSampleRate, bestFreq * 2.0);
+
+  std::printf("  estimated fundamental: %.2f Hz (expected 440.0)\n", bestFreq);
+  CHECK(std::fabs(bestFreq - 440.0) < 2.0);
+  CHECK(fundamental > half);
+  CHECK(fundamental > octave);
+}
+
+void testVoiceManagerMix() {  std::printf("16-voice manager\n");
   constexpr double kSampleRate = 48000.0;
   constexpr int kBlock = 128;
 
@@ -263,6 +324,7 @@ int main() {
   testModelCatalog();
   testEveryModelRenders();
   testHostSampleRates();
+  testPitchAccuracy();
   testVoiceManagerMix();
   testGateAndTail();
   testWavWriter();

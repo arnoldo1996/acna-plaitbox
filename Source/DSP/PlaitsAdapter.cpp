@@ -49,7 +49,7 @@ PlaitsAdapter::~PlaitsAdapter() = default;
 
 void PlaitsAdapter::prepare(double hostSampleRate) {
   hostSampleRate_ = std::max(8000.0, std::min(384000.0, hostSampleRate));
-  sourceIncrement_ = static_cast<double>(kEngineSampleRate) / hostSampleRate_;
+  sourceIncrement_ = kEngineClockRate / hostSampleRate_;
   reset();
 }
 
@@ -110,7 +110,10 @@ void PlaitsAdapter::setLpgColour(float value) {
 }
 
 void PlaitsAdapter::renderEngineBlock() {
-  constexpr int kBlock = static_cast<int>(plaits::kMaxBlockSize);
+  // 12 frames (plaits::kBlockSize) is the hardware control-rate block: envelope
+  // coefficients in voice.cc are expressed per block of this size, so using it
+  // keeps decay and LPG timing faithful to the instrument.
+  constexpr int kBlock = static_cast<int>(plaits::kBlockSize);
   plaits::Voice::Frame frames[kBlock];
 
   voice_->Render(*patch_, *modulations_, frames, kBlock);

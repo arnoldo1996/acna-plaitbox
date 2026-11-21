@@ -17,7 +17,7 @@
 
 #include "Core/ParameterPublisher.h"
 #include "Core/SpscQueue.h"
-#include "Core/Types.h"
+#include "Capture/Chronicle.h"`r`n#include "Core/Types.h"
 #include "Generation/GenerativeEngine.h"
 #include "Generation/Musical.h"
 #include "Core/WavWriter.h"
@@ -655,6 +655,103 @@ void testEvolutionAndMemory() {
   CHECK(generatorB.currentBar() == generator.currentBar());
 }
 
+void testChronicle() {
+  std::printf("chronicle capture\n");
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "acna_chronicle_test";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+
+  acna::Chronicle chronicle;
+  chronicle.setDirectory(dir.string());
+  chronicle.setWindowSeconds(5.0);
+  CHECK(chronicle.prepare(48000.0, 2, 5.0));
+
+  // Feed three seconds of a sine into the rolling buffer.
+  std::vector<float> block(256 * 2, 0.0f);
+  const int blocks = static_cast<int>(3.0 * 48000.0 / 256.0);
+  for (int b = 0; b < blocks; ++b) {
+    for (int i = 0; i < 256; ++i) {
+      const float v = 0.25f * std::sin(2.0f * 3.14159265f * 220.0f *
+                                       static_cast<float>(b * 256 + i) / 48000.0f);
+      block[static_cast<size_t>(i) * 2] = v;
+      block[static_cast<size_t>(i) * 2 + 1] = v;
+    }
+    chronicle.pushBlock(block.data(), 256);
+  }
+
+  for (int i = 0; i < 200 && chronicle.bufferedSeconds() < 2.5; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  std::printf("  buffered: %.2f s, dropped blocks: %d\n",
+              chronicle.bufferedSeconds(), chronicle.droppedBlocks());
+  CHECK(chronicle.bufferedSeconds() >= 2.0);
+  CHECK(chronicle.droppedBlocks() == 0);
+
+  // Capture the last two seconds with a state payload.
+  std::vector<uint8_t> state{1, 2, 3, 4, 5, 6};
+  chronicle.requestCapture(2.0, state, "Test moment", "moment", 7, 123456u);
+
+  for (int i = 0; i < 200 && chronicle.captureCount() == 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  CHECK(chronicle.captureCount() == 1);
+
+  auto captures = chronicle.captures();
+  CHECK(captures.size() == 1);
+  if (!captures.empty()) {
+    const auto& info = captures[0];
+    CHECK(info.kind == "moment");
+    CHECK(info.name == "Test moment");
+    CHECK(info.bar == 7);
+    CHECK(info.seed == 123456u);
+    CHECK(fs::exists(info.wavPath));
+    CHECK(!info.statePath.empty());
+
+    const auto size = fs::file_size(info.wavPath, ec);
+    const double seconds = static_cast<double>(size - 46) / (2.0 * 4.0) / 48000.0;
+    std::printf("  moment: %.2f s, kind %s\n", seconds, info.kind.c_str());
+    CHECK(seconds > 1.5 && seconds < 2.2);
+
+    std::vector<uint8_t> loaded;
+    CHECK(chronicle.loadState(info, loaded));
+    CHECK(loaded.size() == state.size());
+    CHECK(loaded == state);
+  }
+
+  // Continuous recording.
+  CHECK(chronicle.startContinuous(state, 3, 99u));
+  for (int b = 0; b < 120; ++b) {  // ~0.64 s
+    chronicle.pushBlock(block.data(), 256);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  chronicle.stopContinuous();
+  CHECK(!chronicle.continuousActive());
+
+  captures = chronicle.captures();
+  bool foundContinuous = false;
+  for (const auto& info : captures) {
+    if (info.kind == "continuous") {
+      foundContinuous = true;
+      CHECK(fs::exists(info.wavPath));
+    }
+  }
+  CHECK(foundContinuous);
+
+  // Crash recovery: an interrupted .part.wav must be finalised on next scan.
+  {
+    const fs::path part = dir / "interrupted_20260101_120000.part.wav";
+    fs::copy_file(captures.front().wavPath, part, ec);
+    CHECK(fs::exists(part));
+    CHECK(chronicle.recoverInterrupted() >= 1);
+    CHECK(fs::exists(dir / "interrupted_20260101_120000.wav"));
+    CHECK(!fs::exists(part));
+  }
+
+  chronicle.shutdown();
+  fs::remove_all(dir, ec);
+}
+
 void testWavWriter() {  std::printf("wav writer\n");
   const fs::path dir = fs::temp_directory_path() / "acna_plaits_tests";
   std::error_code ec;
@@ -706,6 +803,7 @@ int main() {
   testScalesAndEuclid();
   testGenerator();
   testEvolutionAndMemory();
+  testChronicle();
   testWavWriter();
 
   std::printf("-----------------------\n");

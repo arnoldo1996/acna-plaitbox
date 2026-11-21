@@ -7,6 +7,8 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <thread>
 
 #include <juce_events/juce_events.h>
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -215,6 +217,59 @@ int main() {
     const acna::VoiceConfig voice0 = processor.voiceConfig(0);
     check(voice0.harmonics >= 0.0f && voice0.harmonics <= 1.0f,
           "all voices stay in range");
+  }
+
+  // ---- chronicle capture -----------------------------------------------
+  {
+    const auto temp = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                          .getChildFile("acna_smoke_captures");
+    temp.deleteRecursively();
+    temp.createDirectory();
+#if defined(_WIN32)
+    _putenv_s("ACNA_CAPTURE_DIR", temp.getFullPathName().toRawUTF8());
+#else
+    setenv("ACNA_CAPTURE_DIR", temp.getFullPathName().toRawUTF8(), 1);
+#endif
+
+    AcnaPlaitboxAudioProcessor captureProcessor;
+    captureProcessor.setPlayConfigDetails(0, 2, kRate, kBlock);
+    captureProcessor.prepareToPlay(kRate, kBlock);
+    if (auto* parameter = captureProcessor.parameters().getParameter("generate")) {
+      parameter->setValueNotifyingHost(1.0f);
+    }
+    captureProcessor.setTransportPlaying(true);
+
+    juce::AudioBuffer<float> buffer(2, kBlock);
+    for (int block = 0; block < 300; ++block) {  // ~1.6 s of material
+      buffer.clear();
+      juce::MidiBuffer midi;
+      captureProcessor.processBlock(buffer, midi);
+    }
+
+    const double buffered = captureProcessor.chronicle().bufferedSeconds();
+    std::printf("  chronicle buffered: %.2f s\n", buffered);
+    check(buffered > 0.5, "rolling buffer is filling");
+
+    captureProcessor.captureMoment();
+
+    int files = 0;
+    for (int attempt = 0; attempt < 100 && files == 0; ++attempt) {
+      juce::Thread::sleep(20);
+      files = captureProcessor.captures().size();
+    }
+    check(files >= 1, "capture moment writes a file");
+    if (files > 0) {
+      const auto info = captureProcessor.captures().front();
+      check(juce::File(juce::String(info.wavPath)).existsAsFile(),
+            "capture wav exists");
+      std::vector<uint8_t> state;
+      check(captureProcessor.chronicle().loadState(info, state),
+            "capture stores restorable state");
+      check(!state.empty(), "capture state is not empty");
+    }
+
+    captureProcessor.setTransportPlaying(false);
+    temp.deleteRecursively();
   }
 
   std::printf("-----------------------------\n");

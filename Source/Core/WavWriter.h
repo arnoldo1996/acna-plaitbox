@@ -32,6 +32,10 @@ class WavWriter {
 
   void close();
 
+  // Patches the RIFF/data sizes without closing the file. Used by continuous
+  // capture so an interrupted session still has a valid WAV on disk.
+  void refreshHeader();
+
   bool isOpen() const { return file_.is_open(); }
   int framesWritten() const { return framesWritten_; }
 

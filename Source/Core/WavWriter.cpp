@@ -106,27 +106,29 @@ void WavWriter::write(const float* interleaved, int numFrames) {
   framesWritten_ += numFrames;
 }
 
+void WavWriter::refreshHeader() {
+  if (!file_.is_open() || !headerWritten_) {
+    return;
+  }
+  const bool isFloat = format_ == Format::Float32;
+  const uint16_t bytesPerSample = isFloat ? 4 : 2;
+  const uint32_t dataBytes = static_cast<uint32_t>(framesWritten_) *
+                             static_cast<uint32_t>(numChannels_) * bytesPerSample;
+  const uint32_t headerBytes = isFloat ? 46u : 44u;
+  patchU32(file_, 4, headerBytes - 8u + dataBytes);
+  patchU32(file_, headerBytes - 4u, dataBytes);
+  file_.flush();
+}
+
 void WavWriter::close() {
   if (!file_.is_open()) {
     return;
   }
 
-  if (headerWritten_) {
-    const bool isFloat = format_ == Format::Float32;
-    const uint16_t bytesPerSample = isFloat ? 4 : 2;
-    const uint32_t dataBytes = static_cast<uint32_t>(framesWritten_) *
-                               static_cast<uint32_t>(numChannels_) *
-                               bytesPerSample;
-    // RIFF size = file size - 8. The header is 44 bytes for PCM and 46 for
-    // IEEE float (18-byte fmt chunk).
-    const uint32_t headerBytes = isFloat ? 46u : 44u;
-    patchU32(file_, 4, headerBytes - 8u + dataBytes);
-    patchU32(file_, headerBytes - 4u, dataBytes);
-  }
-
+  refreshHeader();
+  headerWritten_ = false;
   file_.flush();
   file_.close();
-  headerWritten_ = false;
 }
 
 }  // namespace acna

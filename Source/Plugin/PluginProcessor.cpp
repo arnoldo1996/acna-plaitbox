@@ -64,7 +64,9 @@ AcnaPlaitboxAudioProcessor::AcnaPlaitboxAudioProcessor()
   limiter_.setRelease(80.0f);
 }
 
-AcnaPlaitboxAudioProcessor::~AcnaPlaitboxAudioProcessor() = default;
+AcnaPlaitboxAudioProcessor::~AcnaPlaitboxAudioProcessor() {
+  chronicle_.shutdown();
+}
 
 juce::AudioProcessorValueTreeState::ParameterLayout
 AcnaPlaitboxAudioProcessor::createLayout() {
@@ -131,6 +133,16 @@ AcnaPlaitboxAudioProcessor::createLayout() {
   layout.add(std::make_unique<juce::AudioParameterFloat>(
       juce::ParameterID{"memory", 1}, "Memory", percent(), 25.0f));
 
+  // ---- Chronicle (M4) ---------------------------------------------------
+  layout.add(std::make_unique<juce::AudioParameterChoice>(
+      juce::ParameterID{"captureWindow", 1}, "Capture Window",
+      juce::StringArray{"30 s", "1 min", "5 min", "15 min", "30 min"}, 1));
+  layout.add(std::make_unique<juce::AudioParameterChoice>(
+      juce::ParameterID{"captureLength", 1}, "Capture Length",
+      juce::StringArray{"15 s", "30 s", "1 min", "2 min"}, 1));
+  layout.add(std::make_unique<juce::AudioParameterBool>(
+      juce::ParameterID{"autoCapture", 1}, "Auto Capture", false));
+
   return layout;
 }
 
@@ -162,6 +174,29 @@ void AcnaPlaitboxAudioProcessor::prepareToPlay(double sampleRate, int samplesPer
 
   voiceManager_.prepare(currentSampleRate_);
   generator_.prepare(currentSampleRate_);
+
+  // Chronicle: disk-backed rolling buffer in the user's documents folder.
+  juce::File captureDir =
+      juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+          .getChildFile("ACNA PLAITBOX")
+          .getChildFile("Captures");
+  if (const char* overrideDir = std::getenv("ACNA_CAPTURE_DIR")) {
+    if (std::strlen(overrideDir) > 0) {
+      captureDir = juce::File(juce::String::fromUTF8(overrideDir));
+    }
+  }
+  chronicle_.setDirectory(captureDir.getFullPathName().toStdString());
+  captureWindowCached_ = captureWindowSeconds();
+  capturePrepared_ =
+      chronicle_.prepare(currentSampleRate_, 2, captureWindowCached_);
+  chronicle_.setAutoCapture([this] {
+    if (auto* value = parameters_.getRawParameterValue("autoCapture")) {
+      return value->load(std::memory_order_relaxed) > 0.5f;
+    }
+    return false;
+  }());
+
+  captureInterleaved_.assign(8192 * 2, 0.0f);
 
   // Normal launches start stopped (the transport is under user control).
   // Automated screenshots/tests can opt in to an immediate start.
@@ -304,7 +339,33 @@ void AcnaPlaitboxAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     limiter_.process(juce::dsp::ProcessContextReplacing<float>(block));
   }
 
+  pushChronicleAudio(buffer);
   outputPeak_.store(peak, std::memory_order_relaxed);
+}
+
+void AcnaPlaitboxAudioProcessor::pushChronicleAudio(
+    const juce::AudioBuffer<float>& buffer) {
+  if (!capturePrepared_ || buffer.getNumChannels() < 1) {
+    return;
+  }
+  const int numSamples = buffer.getNumSamples();
+  const int capacity = static_cast<int>(captureInterleaved_.size() / 2);
+  if (capacity <= 0) {
+    return;
+  }
+
+  const int numChannels = juce::jmin(2, buffer.getNumChannels());
+  const float* left = buffer.getReadPointer(0);
+  const float* right = numChannels > 1 ? buffer.getReadPointer(1) : left;
+
+  for (int offset = 0; offset < numSamples; offset += capacity) {
+    const int frames = juce::jmin(capacity, numSamples - offset);
+    for (int i = 0; i < frames; ++i) {
+      captureInterleaved_[static_cast<size_t>(i) * 2] = left[offset + i];
+      captureInterleaved_[static_cast<size_t>(i) * 2 + 1] = right[offset + i];
+    }
+    chronicle_.pushBlock(captureInterleaved_.data(), frames);
+  }
 }
 
 acna::VoiceConfig AcnaPlaitboxAudioProcessor::voiceConfig(int index) const {
@@ -485,6 +546,112 @@ void AcnaPlaitboxAudioProcessor::randomiseAll() {
     randomiseVoice(i, 0.65f);
   }
   generator_.setSeed(randomRng_.next());
+}
+
+double AcnaPlaitboxAudioProcessor::captureWindowSeconds() const {
+  int index = 1;
+  if (auto* value = parameters_.getRawParameterValue("captureWindow")) {
+    index = static_cast<int>(value->load(std::memory_order_relaxed));
+  }
+  static const double kWindows[] = {30.0, 60.0, 300.0, 900.0, 1800.0};
+  return kWindows[juce::jlimit(0, 4, index)];
+}
+
+double AcnaPlaitboxAudioProcessor::captureLengthSeconds() const {
+  int index = 1;
+  if (auto* value = parameters_.getRawParameterValue("captureLength")) {
+    index = static_cast<int>(value->load(std::memory_order_relaxed));
+  }
+  static const double kLengths[] = {15.0, 30.0, 60.0, 120.0};
+  return kLengths[juce::jlimit(0, 3, index)];
+}
+
+void AcnaPlaitboxAudioProcessor::syncCaptureSettings() {
+  const double window = captureWindowSeconds();
+  if (std::abs(window - captureWindowCached_) > 0.5) {
+    captureWindowCached_ = window;
+    if (capturePrepared_) {
+      chronicle_.setWindowSeconds(window);
+    }
+  }
+  if (auto* value = parameters_.getRawParameterValue("autoCapture")) {
+    chronicle_.setAutoCapture(value->load(std::memory_order_relaxed) > 0.5f);
+  }
+}
+
+std::vector<uint8_t> AcnaPlaitboxAudioProcessor::serialiseState() {
+  juce::MemoryBlock block;
+  getStateInformation(block);
+  const auto* begin = static_cast<const uint8_t*>(block.getData());
+  return std::vector<uint8_t>(begin, begin + block.getSize());
+}
+
+void AcnaPlaitboxAudioProcessor::captureMoment() {
+  if (!capturePrepared_) {
+    return;
+  }
+  const std::vector<uint8_t> state = serialiseState();
+  const juce::String name =
+      "Moment " + juce::Time::getCurrentTime().formatted("%H:%M:%S");
+  chronicle_.requestCapture(captureLengthSeconds(), state, name.toStdString(),
+                            "moment", generator_.currentBar(),
+                            generator_.seed());
+}
+
+void AcnaPlaitboxAudioProcessor::developBranch() {
+  if (!capturePrepared_) {
+    return;
+  }
+  const std::vector<uint8_t> state = serialiseState();
+  const juce::String name =
+      "Branch " + juce::Time::getCurrentTime().formatted("%H:%M:%S");
+  chronicle_.requestCapture(captureLengthSeconds(), state, name.toStdString(),
+                            "branch", generator_.currentBar(),
+                            generator_.seed());
+}
+
+void AcnaPlaitboxAudioProcessor::setContinuousCapture(bool on) {
+  if (on) {
+    chronicle_.startContinuous(serialiseState(), generator_.currentBar(),
+                               generator_.seed());
+  } else {
+    chronicle_.stopContinuous();
+  }
+}
+
+bool AcnaPlaitboxAudioProcessor::loadCapture(const acna::CaptureInfo& info) {
+  std::vector<uint8_t> state;
+  if (!chronicle_.loadState(info, state)) {
+    return false;
+  }
+  setTransportPlaying(false);
+  setContinuousCapture(false);
+  panic();
+  setStateInformation(state.data(), static_cast<int>(state.size()));
+  lastSentIntent_ = buildIntentFromParameters();
+  intentValid_ = true;
+  return true;
+}
+
+void AcnaPlaitboxAudioProcessor::deleteCapture(const acna::CaptureInfo& info) {
+  const juce::File wav(juce::String(info.wavPath));
+  juce::File meta = wav.getParentDirectory().getChildFile(
+      wav.getFileNameWithoutExtension() + ".meta");
+  wav.deleteFile();
+  meta.deleteFile();
+  if (!info.statePath.empty()) {
+    juce::File state(juce::String(info.statePath));
+    state.deleteFile();
+  }
+}
+
+void AcnaPlaitboxAudioProcessor::revealCaptureFolder() const {
+  const juce::File folder(juce::String(chronicle_.directory()));
+  if (folder.isDirectory()) {
+    folder.revealToUser();
+  } else {
+    folder.getParentDirectory().revealToUser();
+  }
 }
 
 void AcnaPlaitboxAudioProcessor::panic() {  for (int i = 0; i < acna::kMaxVoices; ++i) {

@@ -509,6 +509,265 @@ class StepLeds final : public juce::Component {
   bool running_ = false;
 };
 
+// ---------------------------------------------------------------------------
+// Chronicle / Capture page
+// ---------------------------------------------------------------------------
+
+class CapturePanel final : public juce::Component {
+ public:
+  explicit CapturePanel(AcnaPlaitboxAudioProcessor& processor)
+      : processor_(processor) {
+    title_.setText("CHRONICLE  /  CAPTURE", juce::dontSendNotification);
+    title_.setFont(font(15.0f, true));
+    title_.setColour(juce::Label::textColourId, kText);
+    addAndMakeVisible(title_);
+
+    status_.setFont(font(10.5f));
+    status_.setColour(juce::Label::textColourId, kDim);
+    addAndMakeVisible(status_);
+
+    folder_.setFont(font(9.5f));
+    folder_.setColour(juce::Label::textColourId, kDim.withAlpha(0.9f));
+    folder_.setText(processor_.chronicle().directory(), juce::dontSendNotification);
+    addAndMakeVisible(folder_);
+
+    windowBox_.addItemList({"ROLLING 30 S", "ROLLING 1 MIN", "ROLLING 5 MIN",
+                            "ROLLING 15 MIN", "ROLLING 30 MIN"}, 1);
+    windowBox_.setTextWhenNothingSelected("ROLLING 1 MIN");
+    addAndMakeVisible(windowBox_);
+
+    lengthBox_.addItemList({"CAPTURE 15 S", "CAPTURE 30 S", "CAPTURE 1 MIN",
+                            "CAPTURE 2 MIN"}, 1);
+    lengthBox_.setTextWhenNothingSelected("CAPTURE 30 S");
+    addAndMakeVisible(lengthBox_);
+
+    autoCaptureButton_.setButtonText("AUTO MOMENTS");
+    autoCaptureButton_.setClickingTogglesState(true);
+    addAndMakeVisible(autoCaptureButton_);
+
+    captureButton_.setButtonText("CAPTURE MOMENT");
+    captureButton_.onClick = [this] {
+      processor_.captureMoment();
+      refresh();
+    };
+    addAndMakeVisible(captureButton_);
+
+    developButton_.setButtonText("DEVELOP BRANCH");
+    developButton_.onClick = [this] {
+      processor_.developBranch();
+      refresh();
+    };
+    addAndMakeVisible(developButton_);
+
+    recordButton_.setButtonText("RECORD");
+    recordButton_.setClickingTogglesState(true);
+    recordButton_.onClick = [this] {
+      processor_.setContinuousCapture(recordButton_.getToggleState());
+      refresh();
+    };
+    addAndMakeVisible(recordButton_);
+
+    loadButton_.setButtonText("LOAD");
+    loadButton_.onClick = [this] {
+      const auto* info = selected();
+      if (info != nullptr && processor_.loadCapture(*info)) {
+        if (onLoaded) {
+          onLoaded();
+        }
+      }
+      refresh();
+    };
+    addAndMakeVisible(loadButton_);
+
+    revealButton_.setButtonText("REVEAL");
+    revealButton_.onClick = [this] { processor_.revealCaptureFolder(); };
+    addAndMakeVisible(revealButton_);
+
+    deleteButton_.setButtonText("DELETE");
+    deleteButton_.onClick = [this] {
+      const auto* info = selected();
+      if (info != nullptr) {
+        processor_.deleteCapture(*info);
+      }
+      refresh();
+    };
+    addAndMakeVisible(deleteButton_);
+
+    list_.setModel(&model_);
+    list_.setRowHeight(30);
+    list_.setColour(juce::ListBox::backgroundColourId, juce::Colours::transparentBlack);
+    list_.setColour(juce::ListBox::outlineColourId, kStroke);
+    list_.setOutlineThickness(1);
+    addAndMakeVisible(list_);
+
+    auto& apvts = processor_.parameters();
+    windowAttachment_ =
+        std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+            apvts, "captureWindow", windowBox_);
+    lengthAttachment_ =
+        std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+            apvts, "captureLength", lengthBox_);
+    autoAttachment_ =
+        std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
+            apvts, "autoCapture", autoCaptureButton_);
+
+    refresh();
+  }
+
+  void refresh() {
+    model_.items = processor_.captures();
+    model_.selected = -1;
+    list_.updateContent();
+
+    const bool recording = processor_.continuousCapture();
+    recordButton_.setToggleState(recording, juce::dontSendNotification);
+    recordButton_.setButtonText(recording ? "STOP RECORDING" : "RECORD");
+
+    status_.setText(
+        "ROLLING BUFFER " +
+            juce::String(processor_.chronicle().bufferedSeconds(), 1) + " S   ·   " +
+            (recording ? "RECORDING" : "LIVE") + "   ·   " +
+            juce::String(model_.items.size()) + " CAPTURES",
+        juce::dontSendNotification);
+    status_.setColour(juce::Label::textColourId, recording ? kRed : kDim);
+  }
+
+  void paint(juce::Graphics& g) override {
+    g.fillAll(kPanelDeep);
+
+    auto bounds = getLocalBounds().reduced(16, 14);
+    auto header = bounds.removeFromTop(38);
+    g.setColour(kStroke.withAlpha(0.8f));
+    g.drawHorizontalLine(header.getBottom() + 6, static_cast<float>(bounds.getX()),
+                         static_cast<float>(bounds.getRight()));
+
+    // List header row.
+    auto listArea = list_.getBounds();
+    g.setColour(kDim.withAlpha(0.9f));
+    g.setFont(font(9.0f, true));
+    g.drawText("CAPTURE", listArea.getX() + 10, listArea.getY() - 18,
+               listArea.getWidth() / 2, 14, juce::Justification::centredLeft);
+    g.drawText("KIND", listArea.getX() + listArea.getWidth() * 48 / 100,
+               listArea.getY() - 18, 70, 14, juce::Justification::centredLeft);
+    g.drawText("LENGTH", listArea.getX() + listArea.getWidth() * 64 / 100,
+               listArea.getY() - 18, 70, 14, juce::Justification::centredLeft);
+    g.drawText("BAR / TIME", listArea.getX() + listArea.getWidth() * 78 / 100,
+               listArea.getY() - 18, 120, 14, juce::Justification::centredLeft);
+  }
+
+  void resized() override {
+    auto bounds = getLocalBounds().reduced(16, 14);
+    auto header = bounds.removeFromTop(38);
+    auto titleArea = header.removeFromLeft(320);
+    title_.setBounds(titleArea.removeFromTop(20));
+    status_.setBounds(titleArea.removeFromTop(16));
+
+    bounds.removeFromTop(14);
+    auto left = bounds.removeFromLeft(330);
+    auto right = bounds;
+
+    windowBox_.setBounds(left.removeFromTop(28));
+    left.removeFromTop(6);
+    lengthBox_.setBounds(left.removeFromTop(28));
+    left.removeFromTop(6);
+    autoCaptureButton_.setBounds(left.removeFromTop(26));
+    left.removeFromTop(12);
+    auto row = left.removeFromTop(34);
+    captureButton_.setBounds(row.removeFromLeft(150));
+    row.removeFromLeft(8);
+    developButton_.setBounds(row);
+    left.removeFromTop(8);
+    recordButton_.setBounds(left.removeFromTop(34));
+    left.removeFromTop(12);
+    folder_.setBounds(left.removeFromBottom(40));
+
+    list_.setBounds(right.reduced(6, 18));
+    auto actions = right.removeFromBottom(0);
+    juce::ignoreUnused(actions);
+
+    auto buttonRow = getLocalBounds().reduced(16, 14).removeFromBottom(30);
+    buttonRow.removeFromLeft(330);
+    loadButton_.setBounds(buttonRow.removeFromLeft(80));
+    buttonRow.removeFromLeft(6);
+    revealButton_.setBounds(buttonRow.removeFromLeft(90));
+    buttonRow.removeFromLeft(6);
+    deleteButton_.setBounds(buttonRow.removeFromLeft(80));
+  }
+
+ private:
+  struct Model final : public juce::ListBoxModel {
+    std::vector<acna::CaptureInfo> items;
+    int selected = -1;
+    std::function<void(int)> onSelection;
+
+    int getNumRows() override { return static_cast<int>(items.size()); }
+
+    void paintListBoxItem(int row, juce::Graphics& g, int width, int height,
+                          bool isSelected) override {
+      if (row < 0 || row >= static_cast<int>(items.size())) {
+        return;
+      }
+      const auto& info = items[static_cast<size_t>(row)];
+      if (isSelected) {
+        g.setColour(kViolet.withAlpha(0.20f));
+        g.fillRect(0, 0, width, height);
+      } else if (row % 2 == 1) {
+        g.setColour(juce::Colours::white.withAlpha(0.015f));
+        g.fillRect(0, 0, width, height);
+      }
+
+      g.setColour(kText);
+      g.setFont(font(11.0f, true));
+      g.drawText(juce::String(info.name), 10, 0, width * 45 / 100, height,
+                 juce::Justification::centredLeft);
+
+      g.setColour(kVioletSoft);
+      g.setFont(font(9.5f, true));
+      g.drawText(juce::String(info.kind).toUpperCase(), width * 48 / 100, 0, 80,
+                 height, juce::Justification::centredLeft);
+
+      g.setColour(kDim);
+      g.setFont(font(10.0f));
+      g.drawText(juce::String(info.seconds, 1) + " s", width * 64 / 100, 0, 80,
+                 height, juce::Justification::centredLeft);
+      g.drawText("bar " + juce::String(info.bar) + "   " +
+                     juce::Time(info.createdUnix * 1000).formatted("%H:%M"),
+                 width * 78 / 100, 0, width * 20 / 100, height,
+                 juce::Justification::centredLeft);
+    }
+
+    void selectedRowsChanged(int row) override {
+      selected = row;
+      if (onSelection) {
+        onSelection(row);
+      }
+    }
+  };
+
+  const acna::CaptureInfo* selected() const {
+    if (model_.selected < 0 ||
+        model_.selected >= static_cast<int>(model_.items.size())) {
+      return nullptr;
+    }
+    return &model_.items[static_cast<size_t>(model_.selected)];
+  }
+
+  AcnaPlaitboxAudioProcessor& processor_;
+  juce::Label title_, status_, folder_;
+  juce::ComboBox windowBox_, lengthBox_;
+  juce::TextButton autoCaptureButton_, captureButton_, developButton_, recordButton_;
+  juce::TextButton loadButton_, revealButton_, deleteButton_;
+  juce::ListBox list_;
+  Model model_;
+  std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment>
+      windowAttachment_, lengthAttachment_;
+  std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment>
+      autoAttachment_;
+
+ public:
+  std::function<void()> onLoaded;
+};
+
 }  // namespace
 
 // ===========================================================================
@@ -732,12 +991,22 @@ struct AcnaPlaitboxAudioProcessorEditor::Impl {
             apvts, "midiMode", midiModeBox);
 
     refreshInspector();
+
+    capturePanel = std::make_unique<CapturePanel>(processor);
+    capturePanel->onLoaded = [this] { setTab(0); };
   }
 
   void setTab(int index) {
     activeTab = juce::jlimit(0, tabs.size() - 1, index);
     for (int i = 0; i < tabs.size(); ++i) {
       tabs[i]->setActive(i == activeTab);
+    }
+    if (capturePanel) {
+      capturePanel->setVisible(activeTab == 1);
+      if (activeTab == 1) {
+        capturePanel->refresh();
+        capturePanel->toFront(false);
+      }
     }
     if (onTabChanged) {
       onTabChanged();
@@ -783,6 +1052,12 @@ struct AcnaPlaitboxAudioProcessorEditor::Impl {
     auto left = area.removeFromLeft(258);
     auto right = area.removeFromRight(252);
     auto centre = area.reduced(12, 10);
+
+    if (capturePanel) {
+      capturePanel->setBounds(juce::Rectangle<int>(
+          0, header.getBottom(), bounds.getWidth(),
+          console.getY() - header.getBottom()));
+    }
 
     // ---- header ---------------------------------------------------------
     auto headerArea = header.reduced(18, 0);
@@ -911,6 +1186,7 @@ struct AcnaPlaitboxAudioProcessorEditor::Impl {
   juce::Label logoTitle, logoSub;
   juce::OwnedArray<TabButton> tabs;
   int activeTab = 0;
+  int captureTick = 0;
 
   juce::Label voicesValue, generationValue, compositionValue, exportValue;
   juce::Rectangle<int> labelBounds[4];
@@ -924,6 +1200,7 @@ struct AcnaPlaitboxAudioProcessorEditor::Impl {
   std::unique_ptr<Visualizer> visualizer;
   std::unique_ptr<StepLeds> stepLeds;
   std::unique_ptr<IconButton> playButton, regenerateButton, randomiseButton;
+  std::unique_ptr<CapturePanel> capturePanel;
   std::unique_ptr<PowerButton> generatePower;
 
   juce::OwnedArray<VoiceStrip> strips;
@@ -987,6 +1264,8 @@ AcnaPlaitboxAudioProcessorEditor::AcnaPlaitboxAudioProcessorEditor(
   addAndMakeVisible(*impl_->regenerateButton);
   addAndMakeVisible(*impl_->randomiseButton);
   addAndMakeVisible(*impl_->generatePower);
+  addAndMakeVisible(*impl_->capturePanel);
+  impl_->capturePanel->setVisible(false);
   for (auto* strip : impl_->strips) {
     addAndMakeVisible(strip);
   }
@@ -1004,8 +1283,16 @@ AcnaPlaitboxAudioProcessorEditor::AcnaPlaitboxAudioProcessorEditor(
   addAndMakeVisible(impl_->randomiseVoiceButton);
   addAndMakeVisible(impl_->midiModeBox);
 
-  impl_->tabs[0]->setActive(true);
   impl_->refreshStripSelection();
+  impl_->setTab(0);
+
+  // Test/documentation hook: open directly on a given tab.
+  if (const char* tab = std::getenv("ACNA_TAB")) {
+    const int index = std::atoi(tab);
+    if (index >= 0 && index < impl_->tabs.size()) {
+      impl_->setTab(index);
+    }
+  }
   startTimerHz(30);
 }
 
@@ -1152,7 +1439,7 @@ void AcnaPlaitboxAudioProcessorEditor::paint(juce::Graphics& g) {
         inner.removeFromTop(30), juce::Justification::topLeft, 2);
   }
 
-  if (impl_->activeTab != 0) {
+  if (impl_->activeTab > 1) {
     auto body = getLocalBounds();
     body.removeFromTop(64);
     body.removeFromBottom(200);
@@ -1179,11 +1466,31 @@ bool AcnaPlaitboxAudioProcessorEditor::keyPressed(const juce::KeyPress& key) {
     processor_.toggleTransport();
     return true;
   }
-  if (key.getTextCharacter() == 's' || key.getTextCharacter() == 'S') {
+
+  const juce::juce_wchar character = key.getTextCharacter();
+  if (character >= '1' && character <= '6') {
+    impl_->setTab(static_cast<int>(character - '1'));
+    return true;
+  }
+  if (character == 'c' || character == 'C') {
+    processor_.captureMoment();
+    if (impl_->activeTab == 1) {
+      impl_->capturePanel->refresh();
+    }
+    return true;
+  }
+  if (character == 'b' || character == 'B') {
+    processor_.developBranch();
+    if (impl_->activeTab == 1) {
+      impl_->capturePanel->refresh();
+    }
+    return true;
+  }
+  if (character == 's' || character == 'S') {
     processor_.generator().regenerate();
     return true;
   }
-  if (key.getTextCharacter() == 'r' || key.getTextCharacter() == 'R') {
+  if (character == 'r' || character == 'R') {
     processor_.randomiseAll();
     return true;
   }
@@ -1191,6 +1498,8 @@ bool AcnaPlaitboxAudioProcessorEditor::keyPressed(const juce::KeyPress& key) {
 }
 
 void AcnaPlaitboxAudioProcessorEditor::timerCallback() {
+  processor_.syncCaptureSettings();
+
   const bool running = processor_.generator().running() &&
                        processor_.generator().generating();
   impl_->playButton->setButtonText(running ? "PAUSE" : "PLAY");
@@ -1213,5 +1522,9 @@ void AcnaPlaitboxAudioProcessorEditor::timerCallback() {
   if (impl_->activeTab == 0) {
     // The session panel shows live bar/tempo/seed values.
     repaint(impl_->sessionBounds);
+  }
+
+  if (impl_->activeTab == 1 && (++impl_->captureTick % 15) == 0) {
+    impl_->capturePanel->refresh();
   }
 }

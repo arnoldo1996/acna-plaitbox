@@ -84,6 +84,7 @@ endif()
 
 add_library(acna_core STATIC
   Source/Core/ModelCatalog.cpp
+  Source/Capture/Chronicle.cpp
   Source/Generation/Musical.cpp
   Source/Generation/GenerativeEngine.cpp
   Source/Core/WavWriter.cpp

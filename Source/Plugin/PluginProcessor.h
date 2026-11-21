@@ -11,6 +11,7 @@
 
 #include "Core/Types.h"
 #include "DSP/VoiceManager.h"
+#include "Capture/Chronicle.h"
 #include "Generation/GenerativeEngine.h"
 #include "Generation/Musical.h"
 
@@ -86,6 +87,22 @@ class AcnaPlaitboxAudioProcessor : public juce::AudioProcessor {
   void randomiseVoice(int index, float amount = 1.0f);
   void randomiseAll();
 
+  // ---- Chronicle (M4) ---------------------------------------------------
+  acna::Chronicle& chronicle() { return chronicle_; }
+  const acna::Chronicle& chronicle() const { return chronicle_; }
+  std::vector<acna::CaptureInfo> captures() const { return chronicle_.captures(); }
+
+  void captureMoment();
+  void developBranch();
+  void setContinuousCapture(bool on);
+  bool continuousCapture() const { return chronicle_.continuousActive(); }
+  bool loadCapture(const acna::CaptureInfo& info);
+  void deleteCapture(const acna::CaptureInfo& info);
+  void revealCaptureFolder() const;
+
+  // Applies capture settings from the parameters. Call from the message thread.
+  void syncCaptureSettings();
+
   void panic();
   float outputPeak() const { return outputPeak_.load(std::memory_order_relaxed); }
   double cpuUsage() const { return loadMeasurer_.getLoadAsProportion(); }
@@ -98,12 +115,21 @@ class AcnaPlaitboxAudioProcessor : public juce::AudioProcessor {
   void applyDefaultVoiceSetup();
   acna::MusicalIntent buildIntentFromParameters() const;
   void advanceGenerator(const juce::AudioBuffer<float>& buffer);
+  void pushChronicleAudio(const juce::AudioBuffer<float>& buffer);
+  std::vector<uint8_t> serialiseState();
+  double captureLengthSeconds() const;
+  double captureWindowSeconds() const;
 
   acna::VoiceManager voiceManager_;
   acna::GenerativeEngine generator_;
+  acna::Chronicle chronicle_;
   juce::AudioProcessorValueTreeState parameters_;
   juce::MidiKeyboardState keyboardState_;
   juce::AudioProcessLoadMeasurer loadMeasurer_;
+
+  std::vector<float> captureInterleaved_;
+  double captureWindowCached_ = -1.0;
+  bool capturePrepared_ = false;
 
   std::atomic<bool> standaloneTransport_{false};
   acna::MusicalIntent lastSentIntent_{};

@@ -92,6 +92,7 @@ int main(int argc, char** argv) {
   intent.evolution = 0.4f;
   intent.harmonicDrift = 0.3f;
   generator.setIntent(intent);
+  generator.setEvolution(15.0, 0.6f, 0.3f);
   generator.setRunning(true);
   generator.setGenerating(true);
 
@@ -135,6 +136,7 @@ int main(int argc, char** argv) {
   std::printf("Notes emitted : %llu\n",
               static_cast<unsigned long long>(generator.notesEmitted()));
   std::printf("Bars          : %d\n", generator.currentBar());
+  std::printf("Section       : %s\n", generator.structure().name);
   std::printf("Peak          : %.3f\n", peak);
   std::printf("Result        : %s\n", finite ? "OK" : "FAIL (non-finite)");
   return finite ? 0 : 1;

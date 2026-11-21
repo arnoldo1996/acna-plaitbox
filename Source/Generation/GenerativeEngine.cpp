@@ -79,7 +79,31 @@ void GenerativeEngine::reset() {
       case 15: state.patternLength = 28; break;
       default: state.patternLength = 16; break;
     }
+
+    // Musical memory: every voice starts with an original motif (generation 0).
+    state.motifId = nextMotifId_++;
+    state.motifParent = 0;
+    state.motifGeneration = 0;
+    state.reprise = false;
+    state.memoryCount = 1;
+    state.memoryWrite = 1;
+    state.memory[0].id = state.motifId;
+    state.memory[0].generation = 0;
+    state.memory[0].length = state.motifLength;
+    for (int m = 0; m < 8; ++m) {
+      state.memory[0].degrees[m] = state.motif[m];
+    }
+    publishMotif(i);
   }
+
+  section_ = 1;
+  sectionBarsLeft_ = 16;
+  arcBars_ = 1.0;
+  densityScale_.store(1.0f, std::memory_order_relaxed);
+  energyScale_.store(1.0f, std::memory_order_relaxed);
+  arcProgress_.store(0.0f, std::memory_order_relaxed);
+  sectionIndex_.store(section_, std::memory_order_relaxed);
+  sectionBarsLeftOut_.store(sectionBarsLeft_, std::memory_order_relaxed);
 
   globalStep_ = 0;
   barCount_ = 0;
@@ -96,6 +120,69 @@ void GenerativeEngine::reset() {
 
 bool GenerativeEngine::setIntent(const MusicalIntent& intent) {
   return intentQueue_.push(intent);
+}
+
+void GenerativeEngine::setEvolution(double arcMinutes, float structure,
+                                    float memoryAmount) {
+  arcMinutes_.store(std::max(1.0, std::min(1440.0, arcMinutes)),
+                    std::memory_order_relaxed);
+  structure_.store(std::max(0.0f, std::min(1.0f, structure)),
+                   std::memory_order_relaxed);
+  memory_.store(std::max(0.0f, std::min(1.0f, memoryAmount)),
+                std::memory_order_relaxed);
+}
+
+GenerativeEngine::StructureInfo GenerativeEngine::structure() const {
+  static const char* kNames[] = {"EMERGENCE", "DEVELOPMENT", "CLIMAX", "DRIFT",
+                                 "RETURN"};
+  StructureInfo info;
+  const int index = std::max(0, std::min(4, sectionIndex_.load(std::memory_order_relaxed)));
+  info.name = kNames[index];
+  info.index = index;
+  info.barsRemaining = sectionBarsLeftOut_.load(std::memory_order_relaxed);
+  info.arcProgress = arcProgress_.load(std::memory_order_relaxed);
+  info.densityScale = densityScale_.load(std::memory_order_relaxed);
+  info.energyScale = energyScale_.load(std::memory_order_relaxed);
+  return info;
+}
+
+int GenerativeEngine::motifId(int voice) const {
+  return motifIdOut_[static_cast<size_t>(clampIndex(voice))].load(
+      std::memory_order_relaxed);
+}
+
+int GenerativeEngine::motifGeneration(int voice) const {
+  return motifGenOut_[static_cast<size_t>(clampIndex(voice))].load(
+      std::memory_order_relaxed);
+}
+
+bool GenerativeEngine::motifReprise(int voice) const {
+  return motifRepriseOut_[static_cast<size_t>(clampIndex(voice))].load(
+             std::memory_order_relaxed) != 0;
+}
+
+void GenerativeEngine::publishMotif(int voice) {
+  const VoiceState& state = states_[voice];
+  const size_t index = static_cast<size_t>(voice);
+  motifIdOut_[index].store(static_cast<int>(state.motifId),
+                           std::memory_order_relaxed);
+  motifGenOut_[index].store(state.motifGeneration, std::memory_order_relaxed);
+  motifRepriseOut_[index].store(state.reprise ? 1 : 0,
+                                std::memory_order_relaxed);
+}
+
+float GenerativeEngine::effectiveDensity() const {
+  return std::max(0.05f, std::min(1.0f,
+                                  intent_.density *
+                                      densityScale_.load(
+                                          std::memory_order_relaxed)));
+}
+
+float GenerativeEngine::effectiveEnergy() const {
+  return std::max(0.05f, std::min(1.0f,
+                                  intent_.energy *
+                                      energyScale_.load(
+                                          std::memory_order_relaxed)));
 }
 
 void GenerativeEngine::setGenerating(bool generating) {
@@ -150,13 +237,14 @@ void GenerativeEngine::drainControls() {
 }
 
 int GenerativeEngine::pulsesForRole(int role) const {
+  const float density = effectiveDensity();
   switch (static_cast<VoiceRole>(role)) {
-    case VoiceRole::Bass: return 2 + static_cast<int>(intent_.density * 6.0f);
-    case VoiceRole::Percussion: return 2 + static_cast<int>(intent_.density * 10.0f);
+    case VoiceRole::Bass: return 2 + static_cast<int>(density * 6.0f);
+    case VoiceRole::Percussion: return 2 + static_cast<int>(density * 10.0f);
     case VoiceRole::Chord: return 1;
     case VoiceRole::Drone: return 1;
     case VoiceRole::Texture: return 2;
-    default: return 2 + static_cast<int>(intent_.density * 6.0f);
+    default: return 2 + static_cast<int>(density * 6.0f);
   }
 }
 
@@ -276,7 +364,9 @@ void GenerativeEngine::fireVoice(int voice, VoiceManager& voices, int sampleOffs
       60.0 / (std::max(30.0, tempo_.load(std::memory_order_relaxed)) *
               static_cast<double>(intent_.stepsPerBeat));
 
-  const float baseVelocity = 0.45f + 0.45f * intent_.energy;
+  const float density = effectiveDensity();
+  const float energy = effectiveEnergy();
+  const float baseVelocity = 0.45f + 0.45f * energy;
   const bool downbeat = stepInBar == 0;
 
   auto emit = [&](float note, float velocity, double steps, bool held) {
@@ -291,14 +381,14 @@ void GenerativeEngine::fireVoice(int voice, VoiceManager& voices, int sampleOffs
     case VoiceRole::Drone: {
       if (stepInBar == 0) {
         const int pitch = pitchForVoice(voice, params.role, params, state);
-        emit(static_cast<float>(pitch), 0.35f + 0.25f * intent_.energy, 0.0, true);
+        emit(static_cast<float>(pitch), 0.35f + 0.25f * energy, 0.0, true);
       }
       break;
     }
 
     case VoiceRole::Texture: {
       state.patternLength = 64;
-      if (localStep == 0 && state.rng.chance(0.35f + 0.5f * intent_.density)) {
+      if (localStep == 0 && state.rng.chance(0.35f + 0.5f * density)) {
         const int pitch = pitchForVoice(voice, params.role, params, state);
         emit(static_cast<float>(pitch), baseVelocity * 0.7f,
              static_cast<double>(intent_.stepsPerBeat) * 2.0, false);
@@ -307,7 +397,7 @@ void GenerativeEngine::fireVoice(int voice, VoiceManager& voices, int sampleOffs
     }
 
     case VoiceRole::Bass: {
-      const int pulses = 2 + static_cast<int>(intent_.density * 6.0f);
+      const int pulses = 2 + static_cast<int>(density * 6.0f);
       if (euclideanStep(pulses, 16, localStep, state.rotation)) {
         const int pitch = pitchForVoice(voice, params.role, params, state);
         emit(static_cast<float>(pitch),
@@ -319,13 +409,13 @@ void GenerativeEngine::fireVoice(int voice, VoiceManager& voices, int sampleOffs
     case VoiceRole::Chord: {
       if (stepInBar % 8 == 0) {
         const int pitch = pitchForVoice(voice, params.role, params, state);
-        emit(static_cast<float>(pitch), 0.45f + 0.3f * intent_.energy, 2.5, false);
+        emit(static_cast<float>(pitch), 0.45f + 0.3f * energy, 2.5, false);
       }
       break;
     }
 
     case VoiceRole::Percussion: {
-      const int pulses = 2 + static_cast<int>(intent_.density * 10.0f);
+      const int pulses = 2 + static_cast<int>(density * 10.0f);
       const int length = state.patternLength % 2 == 0 ? state.patternLength : 16;
       if (euclideanStep(pulses, length, localStep, state.rotation)) {
         const int pitch = pitchForVoice(voice, params.role, params, state);
@@ -348,7 +438,7 @@ void GenerativeEngine::fireVoice(int voice, VoiceManager& voices, int sampleOffs
       // stable even when notes are skipped by density.
       const int pitch = pitchForVoice(voice, params.role, params, state);
       const bool rest =
-          state.rng.chance(1.0f - (0.35f + 0.6f * intent_.density));
+          state.rng.chance(1.0f - (0.35f + 0.6f * density));
       if (!rest) {
         emit(static_cast<float>(pitch),
              baseVelocity + (downbeat ? 0.1f : 0.0f), 0.8, false);
@@ -363,6 +453,8 @@ void GenerativeEngine::onBar() {
   ++barCount_;
   currentBar_.store(barCount_, std::memory_order_relaxed);
 
+  updateEvolution();
+
   const int size = scaleSize(intent_.scale);
   if (barCount_ % 4 == 0 && states_[0].rng.chance(intent_.harmonicDrift)) {
     harmonicRoot_ = (harmonicRoot_ + states_[0].rng.range(1, 2)) % size;
@@ -374,6 +466,79 @@ void GenerativeEngine::onBar() {
   }
 }
 
+void GenerativeEngine::updateEvolution() {
+  const double bpm = std::max(30.0, tempo_.load(std::memory_order_relaxed));
+  const double barSeconds = 240.0 / bpm;  // 16 sixteenth steps per bar
+  arcBars_ = std::max(1.0, arcMinutes_.load(std::memory_order_relaxed) * 60.0 /
+                               barSeconds);
+
+  const double position =
+      std::fmod(static_cast<double>(barCount_) / arcBars_, 1.0);
+  arcProgress_.store(static_cast<float>(position), std::memory_order_relaxed);
+
+  if (--sectionBarsLeft_ <= 0) {
+    nextSection();
+  }
+
+  // Slow long-form arc: quiet at the edges of the cycle, fullest mid-arc.
+  const float arcCurve = static_cast<float>(
+      0.5 - 0.5 * std::cos(2.0 * 3.14159265358979 * position));
+
+  static const float kSectionDensity[5] = {0.45f, 0.95f, 1.25f, 0.40f, 0.80f};
+  static const float kSectionEnergy[5] = {0.35f, 0.75f, 1.10f, 0.30f, 0.65f};
+  const int section = std::max(0, std::min(4, section_));
+
+  const float density = kSectionDensity[section] * (0.70f + 0.55f * arcCurve);
+  const float energy = kSectionEnergy[section] * (0.65f + 0.60f * arcCurve);
+
+  densityScale_.store(std::max(0.25f, std::min(1.6f, density)),
+                      std::memory_order_relaxed);
+  energyScale_.store(std::max(0.25f, std::min(1.6f, energy)),
+                     std::memory_order_relaxed);
+  sectionIndex_.store(section, std::memory_order_relaxed);
+  sectionBarsLeftOut_.store(sectionBarsLeft_, std::memory_order_relaxed);
+}
+
+void GenerativeEngine::nextSection() {
+  Rng& rng = states_[0].rng;
+  const float structure = structure_.load(std::memory_order_relaxed);
+
+  // Biased random walk through the section types. Low structure lingers in
+  // development; high structure reaches for climaxes and breakdowns.
+  const float climaxWeight = 0.08f + 0.34f * structure;
+  const float driftWeight = 0.10f + 0.24f * structure;
+  const float developmentWeight = 0.46f - 0.18f * structure;
+  const float emergenceWeight = 0.18f - 0.08f * structure;
+  const float returnWeight = 0.16f;
+  const float total = climaxWeight + driftWeight + developmentWeight +
+                      emergenceWeight + returnWeight;
+
+  float pick = rng.uniform() * total;
+  int next = 1;
+  if ((pick -= climaxWeight) < 0.0f) {
+    next = 2;
+  } else if ((pick -= driftWeight) < 0.0f) {
+    next = 3;
+  } else if ((pick -= developmentWeight) < 0.0f) {
+    next = 1;
+  } else if ((pick -= emergenceWeight) < 0.0f) {
+    next = 0;
+  } else {
+    next = 4;
+  }
+
+  if (next == section_ && rng.chance(0.6f)) {
+    next = (next + rng.range(1, 4)) % 5;
+  }
+
+  section_ = next;
+  const float lengthScale = 1.25f - 0.6f * structure;
+  sectionBarsLeft_ = std::max(
+      4, static_cast<int>((8.0f + static_cast<float>(rng.range(0, 16))) *
+                          lengthScale));
+}
+
+
 void GenerativeEngine::evolvePatterns() {
   for (int v = 0; v < kMaxVoices; ++v) {
     VoiceState& state = states_[v];
@@ -381,6 +546,8 @@ void GenerativeEngine::evolvePatterns() {
     if (!state.rng.chance(mutation)) {
       continue;
     }
+
+    const uint32_t previousId = state.motifId;
 
     // Motif mutation: small interval moves keep the lineage recognisable.
     const int index = state.rng.range(0, state.motifLength - 1);
@@ -401,6 +568,37 @@ void GenerativeEngine::evolvePatterns() {
       state.motif[index] = static_cast<int>(
           std::lround(state.motif[index] * (1.0f - 0.5f * (intent_.stability - 0.5f))));
     }
+
+    // M3 musical memory: every accepted mutation is a new generation. The
+    // memory control can instead reprise an older motif from the lineage.
+    state.motifGeneration = state.motifGeneration + 1;
+    state.reprise = false;
+
+    const float memory = memory_.load(std::memory_order_relaxed);
+    if (memory > 0.01f && state.memoryCount > 0 &&
+        state.rng.chance(memory * 0.30f)) {
+      const int pick = state.rng.range(0, state.memoryCount - 1);
+      const StoredMotif& recalled = state.memory[pick];
+      for (int k = 0; k < 8; ++k) {
+        state.motif[k] = recalled.degrees[k];
+      }
+      state.motifGeneration = recalled.generation + 1;
+      state.reprise = true;
+    }
+
+    state.motifId = nextMotifId_++;
+    state.motifParent = previousId;
+
+    StoredMotif& slot = state.memory[state.memoryWrite];
+    slot.id = state.motifId;
+    slot.generation = state.motifGeneration;
+    slot.length = state.motifLength;
+    for (int k = 0; k < 8; ++k) {
+      slot.degrees[k] = state.motif[k];
+    }
+    state.memoryWrite = (state.memoryWrite + 1) % 6;
+    state.memoryCount = std::min(6, state.memoryCount + 1);
+    publishMotif(v);
   }
 
   // Keep pattern lengths bounded and musically useful (polymeter happens

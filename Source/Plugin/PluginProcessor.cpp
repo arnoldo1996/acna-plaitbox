@@ -1,6 +1,7 @@
 #include "PluginProcessor.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <mutex>
 
 #include "PluginEditor.h"
@@ -44,10 +45,12 @@ AcnaPlaitboxAudioProcessor::AcnaPlaitboxAudioProcessor()
     channel.fill(-1);
   }
   for (int i = 0; i < acna::kMaxVoices; ++i) {
-    enabled_[static_cast<size_t>(i)].store(true);
     muted_[static_cast<size_t>(i)].store(false);
+    enabled_[static_cast<size_t>(i)].store(true);
     soloed_[static_cast<size_t>(i)].store(false);
   }
+
+  randomRng_.seed(static_cast<uint32_t>(juce::Time::getMillisecondCounter()));
 
   applyDefaultVoiceSetup();
 
@@ -119,6 +122,15 @@ AcnaPlaitboxAudioProcessor::createLayout() {
   layout.add(std::make_unique<juce::AudioParameterChoice>(
       juce::ParameterID{kScaleId, 1}, "Scale", scales, 7));  // pentatonic minor
 
+  // ---- long-form evolution (M3) ----------------------------------------
+  layout.add(std::make_unique<juce::AudioParameterFloat>(
+      juce::ParameterID{"arc", 1}, "Arc (minutes)",
+      juce::NormalisableRange<float>(5.0f, 240.0f, 1.0f), 60.0f));
+  layout.add(std::make_unique<juce::AudioParameterFloat>(
+      juce::ParameterID{"structure", 1}, "Structure", percent(), 50.0f));
+  layout.add(std::make_unique<juce::AudioParameterFloat>(
+      juce::ParameterID{"memory", 1}, "Memory", percent(), 25.0f));
+
   return layout;
 }
 
@@ -151,13 +163,10 @@ void AcnaPlaitboxAudioProcessor::prepareToPlay(double sampleRate, int samplesPer
   voiceManager_.prepare(currentSampleRate_);
   generator_.prepare(currentSampleRate_);
 
-  // A generative instrument should start speaking when opened standalone. In a
-  // DAW the host transport decides, and the UI transport can audition anyway.
-  // (The standalone wrapper reports Undefined/Standalone depending on build.)
-  const bool freeRunning = wrapperType == wrapperType_Standalone ||
-                           wrapperType == wrapperType_Undefined;
-  if (freeRunning) {
-    standaloneTransport_.store(true, std::memory_order_relaxed);
+  // Normal launches start stopped (the transport is under user control).
+  // Automated screenshots/tests can opt in to an immediate start.
+  if (const char* autoplay = std::getenv("ACNA_AUTOPLAY")) {
+    standaloneTransport_.store(autoplay[0] == '1', std::memory_order_relaxed);
   }
 
   // Allow for hosts that hand us bigger blocks than announced. Bigger blocks
@@ -428,6 +437,15 @@ void AcnaPlaitboxAudioProcessor::advanceGenerator(
   generator_.setRunning(running);
   generator_.setGenerating(generate);
 
+  auto raw = [this](const char* id, float fallback) {
+    if (auto* value = parameters_.getRawParameterValue(id)) {
+      return value->load(std::memory_order_relaxed);
+    }
+    return fallback;
+  };
+  generator_.setEvolution(raw("arc", 60.0f), raw("structure", 50.0f) / 100.0f,
+                          raw("memory", 25.0f) / 100.0f);
+
   const acna::MusicalIntent intent = buildIntentFromParameters();
   if (!intentValid_ ||
       std::memcmp(&intent, &lastSentIntent_, sizeof(intent)) != 0) {
@@ -442,8 +460,34 @@ void AcnaPlaitboxAudioProcessor::advanceGenerator(
 }
 
 
-void AcnaPlaitboxAudioProcessor::panic() {
+void AcnaPlaitboxAudioProcessor::randomiseVoice(int index, float amount) {
+  const int i = juce::jlimit(0, acna::kMaxVoices - 1, index);
+  const float t = juce::jlimit(0.0f, 1.0f, amount);
+
+  auto blend = [this, t](float current, float lo, float hi) {
+    const float target = lo + (hi - lo) * randomRng_.uniform();
+    return current + (target - current) * t;
+  };
+
+  acna::VoiceConfig config = voiceConfig(i);
+  config.harmonics = juce::jlimit(0.0f, 1.0f, blend(config.harmonics, 0.05f, 0.95f));
+  config.timbre = juce::jlimit(0.0f, 1.0f, blend(config.timbre, 0.05f, 0.95f));
+  config.morph = juce::jlimit(0.0f, 1.0f, blend(config.morph, 0.05f, 0.95f));
+  config.decay = juce::jlimit(0.05f, 0.95f, blend(config.decay, 0.15f, 0.85f));
+  config.lpgColour = juce::jlimit(0.0f, 1.0f, blend(config.lpgColour, 0.1f, 0.9f));
+  config.pan = juce::jlimit(-1.0f, 1.0f, blend(config.pan, -0.9f, 0.9f));
+  config.auxSend = juce::jlimit(0.0f, 1.0f, blend(config.auxSend, 0.05f, 0.5f));
+  setVoiceConfig(i, config);
+}
+
+void AcnaPlaitboxAudioProcessor::randomiseAll() {
   for (int i = 0; i < acna::kMaxVoices; ++i) {
+    randomiseVoice(i, 0.65f);
+  }
+  generator_.setSeed(randomRng_.next());
+}
+
+void AcnaPlaitboxAudioProcessor::panic() {  for (int i = 0; i < acna::kMaxVoices; ++i) {
     voiceManager_.voice(i).allNotesOff();
     voiceManager_.voice(i).noteOff();
   }

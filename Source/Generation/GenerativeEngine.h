@@ -41,6 +41,28 @@ class GenerativeEngine {
   uint32_t seed() const { return seed_.load(std::memory_order_relaxed); }
   void regenerate();
 
+  // ---- M3: evolution and memory ----------------------------------------
+  // Long-form controls. All are safe to change while audio runs.
+  void setEvolution(double arcMinutes, float structure, float memoryAmount);
+  double arcMinutes() const { return arcMinutes_.load(std::memory_order_relaxed); }
+  float structureAmount() const { return structure_.load(std::memory_order_relaxed); }
+  float memoryAmount() const { return memory_.load(std::memory_order_relaxed); }
+
+  struct StructureInfo {
+    const char* name = "DEVELOPMENT";
+    int index = 1;
+    int barsRemaining = 0;
+    float arcProgress = 0.0f;
+    float densityScale = 1.0f;
+    float energyScale = 1.0f;
+  };
+  StructureInfo structure() const;
+
+  // Motif lineage for the UI (per voice).
+  int motifId(int voice) const;
+  int motifGeneration(int voice) const;
+  bool motifReprise(int voice) const;
+
   // Audio-thread API.
   void setTempo(double bpm);
   void render(VoiceManager& voices, int numSamples);
@@ -58,6 +80,13 @@ class GenerativeEngine {
   }
 
  private:
+  struct StoredMotif {
+    uint32_t id = 0;
+    int degrees[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int length = 8;
+    int generation = 0;
+  };
+
   struct VoiceState {
     Rng rng{0x9e3779b9u};
     int patternLength = 16;
@@ -69,6 +98,15 @@ class GenerativeEngine {
     int octave = 0;
     float gateSteps = 0.8f;
     float activity = 0.0f;
+
+    // Musical memory (M3): lineage of this voice's motif.
+    uint32_t motifId = 0;
+    uint32_t motifParent = 0;
+    int motifGeneration = 0;
+    bool reprise = false;
+    StoredMotif memory[6];
+    int memoryCount = 0;
+    int memoryWrite = 0;
   };
 
   static int clampIndex(int index);
@@ -79,6 +117,13 @@ class GenerativeEngine {
   void onBar();
   void evolvePatterns();
   void updateActivity(int numSamples);
+
+  void updateEvolution();
+  void nextSection();
+  float effectiveDensity() const;
+  float effectiveEnergy() const;
+  void rememberMotif(VoiceState& state, bool repriseMode);
+  void publishMotif(int voice);
 
   int baseStepForRole(int role) const;
   int pulsesForRole(int role) const;
@@ -109,6 +154,26 @@ class GenerativeEngine {
   int harmonicRoot_ = 0;
   uint32_t activeSeed_ = 0x5eed1234u;
   bool wasRunning_ = false;
+
+  // ---- evolution / structure -------------------------------------------
+  std::atomic<double> arcMinutes_{60.0};
+  std::atomic<float> structure_{0.5f};
+  std::atomic<float> memory_{0.25f};
+  std::atomic<int> sectionIndex_{1};
+  std::atomic<int> sectionBarsLeftOut_{0};
+  std::atomic<float> arcProgress_{0.0f};
+  std::atomic<float> densityScale_{1.0f};
+  std::atomic<float> energyScale_{1.0f};
+
+  int section_ = 1;          // 0 emergence, 1 development, 2 climax, 3 drift, 4 return
+  int sectionBarsLeft_ = 16;
+  double arcBars_ = 0.0;
+  uint32_t nextMotifId_ = 1;
+  uint32_t memoryRng_ = 0x1f123bb5u;
+
+  std::array<std::atomic<int>, kMaxVoices> motifIdOut_{};
+  std::array<std::atomic<int>, kMaxVoices> motifGenOut_{};
+  std::array<std::atomic<int>, kMaxVoices> motifRepriseOut_{};
 };
 
 }  // namespace acna

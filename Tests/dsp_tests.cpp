@@ -567,6 +567,94 @@ void testGenerator() {
         generatorC.notesEmitted() == before);
 }
 
+void testEvolutionAndMemory() {
+  std::printf("evolution controller and musical memory\n");
+  constexpr int kBlock = 256;
+  constexpr double kRate = 48000.0;
+
+  acna::VoiceManager voices;
+  voices.prepare(kRate);
+  for (int i = 0; i < voices.numVoices(); ++i) {
+    acna::VoiceConfig config = voices.voice(i).config();
+    config.model = i % acna::kModelCount;
+    config.role = i < 2 ? acna::VoiceRole::Drone : acna::VoiceRole::Melody;
+    config.gateMode = i < 2 ? acna::GateMode::Sustained
+                            : acna::GateMode::Enveloped;
+    voices.voice(i).setConfig(config);
+  }
+
+  acna::GenerativeEngine generator;
+  generator.prepare(kRate);
+  generator.setSeed(0xabcd1234);
+  generator.setTempo(180.0);
+  generator.setEvolution(0.05, 1.0f, 0.4f);  // 3 s arc, strong structure
+
+  acna::MusicalIntent intent;
+  intent.density = 0.6f;
+  intent.energy = 0.6f;
+  intent.evolution = 1.0f;   // force mutations
+  intent.stability = 0.2f;
+  generator.setIntent(intent);
+  generator.setRunning(true);
+
+  std::vector<float> buffer(static_cast<size_t>(kBlock) * 2, 0.0f);
+  const int blocks = static_cast<int>(30.0 * kRate / kBlock);
+  int sectionChanges = 0;
+  int lastSection = generator.structure().index;
+  float peak = 0.0f;
+  bool finite = true;
+
+  for (int i = 0; i < blocks; ++i) {
+    generator.render(voices, kBlock);
+    voices.render(buffer.data(), kBlock, 2);
+    for (float v : buffer) {
+      finite = finite && std::isfinite(v);
+      peak = std::max(peak, std::fabs(v));
+    }
+    const int section = generator.structure().index;
+    if (section != lastSection) {
+      ++sectionChanges;
+      lastSection = section;
+    }
+  }
+
+  std::printf("  bars: %d, section changes: %d, motif gen: %d\n",
+              generator.currentBar(), sectionChanges,
+              generator.motifGeneration(5));
+
+  CHECK(finite);
+  CHECK(peak > 1.0e-3f);
+  CHECK(generator.structure().arcProgress >= 0.0f);
+  CHECK(sectionChanges >= 1);
+  CHECK(generator.motifGeneration(5) > 0);
+  CHECK(generator.motifId(5) > 0);
+
+  // Memory must stay bounded and the lineage must remain deterministic.
+  acna::VoiceManager voicesB;
+  voicesB.prepare(kRate);
+  for (int i = 0; i < voicesB.numVoices(); ++i) {
+    acna::VoiceConfig config = voicesB.voice(i).config();
+    config.model = i % acna::kModelCount;
+    config.role = i < 2 ? acna::VoiceRole::Drone : acna::VoiceRole::Melody;
+    config.gateMode = i < 2 ? acna::GateMode::Sustained
+                            : acna::GateMode::Enveloped;
+    voicesB.voice(i).setConfig(config);
+  }
+  acna::GenerativeEngine generatorB;
+  generatorB.prepare(kRate);
+  generatorB.setSeed(0xabcd1234);
+  generatorB.setTempo(180.0);
+  generatorB.setEvolution(0.05, 1.0f, 0.4f);
+  generatorB.setIntent(intent);
+  generatorB.setRunning(true);
+  for (int i = 0; i < blocks; ++i) {
+    generatorB.render(voicesB, kBlock);
+    voicesB.render(buffer.data(), kBlock, 2);
+  }
+  CHECK(generatorB.motifGeneration(5) == generator.motifGeneration(5));
+  CHECK(generatorB.currentBar() == generator.currentBar());
+}
+
 void testWavWriter() {  std::printf("wav writer\n");
   const fs::path dir = fs::temp_directory_path() / "acna_plaits_tests";
   std::error_code ec;
@@ -617,6 +705,7 @@ int main() {
   testParameterSnapshot();
   testScalesAndEuclid();
   testGenerator();
+  testEvolutionAndMemory();
   testWavWriter();
 
   std::printf("-----------------------\n");

@@ -79,6 +79,13 @@ class AcnaPlaitboxAudioProcessor : public juce::AudioProcessor {
     return standaloneTransport_.load(std::memory_order_relaxed);
   }
   void toggleTransport();
+
+  // ---- randomisation ----------------------------------------------------
+  // Randomises the sound of one voice (keeping model and role) or the whole
+  // ensemble plus a fresh musical seed.
+  void randomiseVoice(int index, float amount = 1.0f);
+  void randomiseAll();
+
   void panic();
   float outputPeak() const { return outputPeak_.load(std::memory_order_relaxed); }
   double cpuUsage() const { return loadMeasurer_.getLoadAsProportion(); }
@@ -100,6 +107,7 @@ class AcnaPlaitboxAudioProcessor : public juce::AudioProcessor {
 
   std::atomic<bool> standaloneTransport_{false};
   acna::MusicalIntent lastSentIntent_{};
+  acna::Rng randomRng_{0x51ed270bu};
   bool intentValid_ = false;
   double lastTempo_ = 0.0;
 

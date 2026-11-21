@@ -143,7 +143,7 @@ class PlaitboxLookAndFeel final : public juce::LookAndFeel_V4 {
       auto text = bounds.reduced(8.0f, 0.0f);
       g.drawText(slider.getName(), text, juce::Justification::centredLeft);
       g.setColour(kText.withAlpha(0.75f));
-      g.drawText(juce::String(juce::roundToInt(fraction * 100.0f)), text,
+      g.drawText(slider.getTextFromValue(slider.getValue()), text,
                  juce::Justification::centredRight);
     }
   }
@@ -572,12 +572,16 @@ struct AcnaPlaitboxAudioProcessorEditor::Impl {
                                 {"evolution", "Evolution"},
                                 {"stability", "Stability"},
                                 {"harmonicDrift", "Harmonic Drift"},
-                                {"swing", "Swing"}};
+                                {"swing", "Swing"},
+                                {"structure", "Structure"},
+                                {"memory", "Memory"},
+                                {"arc", "Arc (min)"}};
     for (const auto& spec : specs) {
       auto* slider = new juce::Slider(juce::Slider::LinearBar, juce::Slider::NoTextBox);
       slider->setName(spec.name);
       slider->setRange(0.0, 100.0, 0.1);
       slider->setColour(juce::Slider::trackColourId, kViolet.withAlpha(0.75f));
+      slider->setNumDecimalPlacesToDisplay(0);
       slider->setLookAndFeel(lookAndFeel.get());
       intentSliders.add(slider);
       intentAttachments.push_back(
@@ -590,10 +594,6 @@ struct AcnaPlaitboxAudioProcessorEditor::Impl {
 
     playButton = std::make_unique<IconButton>("PLAY");
     playButton->onClick = [this] { processor.toggleTransport(); };
-    captureButton = std::make_unique<IconButton>("CAPTURE");
-    captureButton->setEnabled(false);
-    developButton = std::make_unique<IconButton>("DEVELOP");
-    developButton->setEnabled(false);
 
     generatePower = std::make_unique<PowerButton>();
     generatePower->onClick = [this] {
@@ -607,6 +607,13 @@ struct AcnaPlaitboxAudioProcessorEditor::Impl {
     regenerateButton->onClick = [this] {
       processor.generator().regenerate();
       refreshInspector();
+    };
+
+    randomiseButton = std::make_unique<IconButton>("RANDOM");
+    randomiseButton->onClick = [this] {
+      processor.randomiseAll();
+      refreshInspector();
+      refreshStripSelection();
     };
 
     for (int i = 0; i < acna::kMaxVoices; ++i) {
@@ -650,6 +657,7 @@ struct AcnaPlaitboxAudioProcessorEditor::Impl {
       auto* slider = new juce::Slider(juce::Slider::LinearBar, juce::Slider::NoTextBox);
       slider->setName(name);
       slider->setRange(0.0, 1.0, 0.001);
+      slider->setNumDecimalPlacesToDisplay(2);
       slider->setColour(juce::Slider::trackColourId, kViolet.withAlpha(0.6f));
       inspectorSliders.add(slider);
       return slider;
@@ -700,6 +708,12 @@ struct AcnaPlaitboxAudioProcessorEditor::Impl {
       config.gateMode = droneButton.getToggleState() ? acna::GateMode::Sustained
                                                      : acna::GateMode::Enveloped;
       processor.setVoiceConfig(selectedVoice, config);
+    };
+
+    randomiseVoiceButton.setButtonText("RANDOMISE VOICE");
+    randomiseVoiceButton.onClick = [this] {
+      processor.randomiseVoice(selectedVoice, 1.0f);
+      refreshInspector();
     };
 
     auto& apvts = processor.parameters();
@@ -825,33 +839,31 @@ struct AcnaPlaitboxAudioProcessorEditor::Impl {
     centre.removeFromTop(8);
 
     auto transportRow = centre;
-    auto leftTransport = transportRow.removeFromLeft(286);
-    generatePower->setBounds(leftTransport.removeFromLeft(118));
-    leftTransport.removeFromLeft(9);
-    playButton->setBounds(leftTransport.removeFromLeft(70));
-    leftTransport.removeFromLeft(9);
-    regenerateButton->setBounds(leftTransport.removeFromLeft(70));
-
-    auto rightTransport = transportRow.removeFromRight(176);
-    captureButton->setBounds(rightTransport.removeFromLeft(83));
-    rightTransport.removeFromLeft(9);
-    developButton->setBounds(rightTransport);
+    auto leftTransport = transportRow.removeFromLeft(360);
+    generatePower->setBounds(leftTransport.removeFromLeft(112));
+    leftTransport.removeFromLeft(8);
+    playButton->setBounds(leftTransport.removeFromLeft(66));
+    leftTransport.removeFromLeft(8);
+    regenerateButton->setBounds(leftTransport.removeFromLeft(62));
+    leftTransport.removeFromLeft(8);
+    randomiseButton->setBounds(leftTransport.removeFromLeft(78));
 
     stepLeds->setBounds(transportRow.reduced(20, 14));
 
     // ---- right column ---------------------------------------------------
     auto rightArea = right.reduced(16, 14);
-    sessionBounds = rightArea.removeFromTop(70);
+    sessionBounds = rightArea.removeFromTop(92);
     rightArea.removeFromTop(10);
 
-    const int inspectorHeight = juce::jmin(rightArea.getHeight() - 132, 340);
+    const int inspectorHeight = juce::jmin(rightArea.getHeight() - 132, 310);
     inspectorBounds = rightArea.removeFromTop(inspectorHeight);
     rightArea.removeFromTop(10);
     telemetryBounds = rightArea;
     auto inspector = inspectorBounds.reduced(10, 10);
     auto titleRow = inspector.removeFromTop(16);
     juce::ignoreUnused(titleRow);
-    inspector.removeFromTop(6);
+    inspector.removeFromTop(16);  // subtitle drawn in paint
+    inspector.removeFromTop(4);
 
     auto modelRow = inspector.removeFromTop(26);
     modelBox.setBounds(modelRow.removeFromLeft(modelRow.getWidth() * 3 / 5));
@@ -872,6 +884,9 @@ struct AcnaPlaitboxAudioProcessorEditor::Impl {
       slider->setBounds(inspector.removeFromTop(19));
       inspector.removeFromTop(3);
     }
+
+    inspector.removeFromTop(6);
+    randomiseVoiceButton.setBounds(inspector.removeFromTop(24));
 
     // ---- console --------------------------------------------------------
     auto consoleArea = console.reduced(16, 12);
@@ -908,8 +923,7 @@ struct AcnaPlaitboxAudioProcessorEditor::Impl {
 
   std::unique_ptr<Visualizer> visualizer;
   std::unique_ptr<StepLeds> stepLeds;
-  std::unique_ptr<IconButton> playButton, captureButton, developButton,
-      regenerateButton;
+  std::unique_ptr<IconButton> playButton, regenerateButton, randomiseButton;
   std::unique_ptr<PowerButton> generatePower;
 
   juce::OwnedArray<VoiceStrip> strips;
@@ -927,6 +941,7 @@ struct AcnaPlaitboxAudioProcessorEditor::Impl {
   juce::Slider* lpg_ = nullptr;
   juce::Slider pan_;
   juce::TextButton muteButton, soloButton, droneButton;
+  juce::TextButton randomiseVoiceButton;
 
   std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>
       masterAttachment;
@@ -969,9 +984,8 @@ AcnaPlaitboxAudioProcessorEditor::AcnaPlaitboxAudioProcessorEditor(
   addAndMakeVisible(*impl_->visualizer);
   addAndMakeVisible(*impl_->stepLeds);
   addAndMakeVisible(*impl_->playButton);
-  addAndMakeVisible(*impl_->captureButton);
-  addAndMakeVisible(*impl_->developButton);
   addAndMakeVisible(*impl_->regenerateButton);
+  addAndMakeVisible(*impl_->randomiseButton);
   addAndMakeVisible(*impl_->generatePower);
   for (auto* strip : impl_->strips) {
     addAndMakeVisible(strip);
@@ -987,6 +1001,7 @@ AcnaPlaitboxAudioProcessorEditor::AcnaPlaitboxAudioProcessorEditor(
   addAndMakeVisible(impl_->muteButton);
   addAndMakeVisible(impl_->soloButton);
   addAndMakeVisible(impl_->droneButton);
+  addAndMakeVisible(impl_->randomiseVoiceButton);
   addAndMakeVisible(impl_->midiModeBox);
 
   impl_->tabs[0]->setActive(true);
@@ -1052,12 +1067,20 @@ void AcnaPlaitboxAudioProcessorEditor::paint(juce::Graphics& g) {
       g.setColour(kText);
       g.drawText(value, row, juce::Justification::centredRight);
     };
-    line("Bar", juce::String(impl_->processor.generator().currentBar()));
+    line("Bar", juce::String(impl_->processor.generator().currentBar() + 1));
     line("Tempo", juce::String(impl_->processor.generator().tempo(), 0) + " bpm");
-    line("Seed", juce::String::toHexString(
-                     static_cast<int>(impl_->processor.generator().seed()))
-                     .paddedLeft('0', 8)
-                     .toUpperCase());
+    line("Section", impl_->processor.generator().structure().name);
+
+    // Arc progress bar.
+    auto arc = inner.removeFromTop(12);
+    arc = arc.withSizeKeepingCentre(arc.getWidth(), 3);
+    g.setColour(juce::Colour::fromRGB(38, 34, 52));
+    g.fillRoundedRectangle(arc.toFloat(), 1.5f);
+    const float progress = impl_->processor.generator().structure().arcProgress;
+    g.setColour(kViolet);
+    g.fillRoundedRectangle(
+        arc.toFloat().withWidth(arc.getWidth() * juce::jlimit(0.0f, 1.0f, progress)),
+        1.5f);
   }
 
   // Inspector panel.
@@ -1070,20 +1093,15 @@ void AcnaPlaitboxAudioProcessorEditor::paint(juce::Graphics& g) {
     g.drawText("VOICE " + juce::String(impl_->selectedVoice + 1) + "  /  DETAILS",
                inner.removeFromTop(14), juce::Justification::centredLeft);
 
-    // Descriptive footer: what the selected voice is doing right now.
-    auto footer = panel.reduced(12, 10).removeFromBottom(54);
-    const acna::VoiceConfig config = impl_->processor.voiceConfig(impl_->selectedVoice);
-    g.setColour(kText);
-    g.setFont(font(11.0f, true));
-    g.drawText(acna::modelInfo(config.model).name, footer.removeFromTop(16),
-               juce::Justification::centredLeft);
-    g.setColour(kDim);
-    g.setFont(font(10.0f));
-    g.drawFittedText(
-        juce::String(voiceRoleLabel(config.role)) + "  ·  " +
-            acna::modelInfo(config.model).primaryUse + "  ·  aux " +
-            juce::String(juce::roundToInt(config.auxSend * 100.0f)) + "%",
-        footer, juce::Justification::topLeft, 2);
+    const auto& generator = impl_->processor.generator();
+    const int generation = generator.motifGeneration(impl_->selectedVoice);
+    const int motif = generator.motifId(impl_->selectedVoice);
+    g.setColour(kVioletSoft);
+    g.setFont(font(9.0f, true));
+    g.drawText("MOTIF " + juce::String(motif).paddedLeft('0', 3) + "  ·  GEN " +
+                   juce::String(generation) +
+                   (generator.motifReprise(impl_->selectedVoice) ? "  ·  REPRISE" : ""),
+               inner.removeFromTop(14), juce::Justification::centredLeft);
   }
 
   // Console footer: MIDI routing label and pad hint.
@@ -1154,6 +1172,22 @@ void AcnaPlaitboxAudioProcessorEditor::paint(juce::Graphics& g) {
 
 void AcnaPlaitboxAudioProcessorEditor::resized() {
   impl_->layout(getLocalBounds());
+}
+
+bool AcnaPlaitboxAudioProcessorEditor::keyPressed(const juce::KeyPress& key) {
+  if (key == juce::KeyPress::spaceKey) {
+    processor_.toggleTransport();
+    return true;
+  }
+  if (key.getTextCharacter() == 's' || key.getTextCharacter() == 'S') {
+    processor_.generator().regenerate();
+    return true;
+  }
+  if (key.getTextCharacter() == 'r' || key.getTextCharacter() == 'R') {
+    processor_.randomiseAll();
+    return true;
+  }
+  return false;
 }
 
 void AcnaPlaitboxAudioProcessorEditor::timerCallback() {

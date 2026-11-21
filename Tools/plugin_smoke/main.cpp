@@ -63,12 +63,13 @@ int main() {
   processor.prepareToPlay(kRate, kBlock);
 
   // The headless console target counts as a non-host context, so the engine
-  // auto-starts. Take manual control for the deterministic MIDI tests.
+  // starts stopped. Take manual control for the deterministic MIDI tests.
   auto setGenerate = [&processor](bool on) {
     if (auto* parameter = processor.parameters().getParameter("generate")) {
       parameter->setValueNotifyingHost(on ? 1.0f : 0.0f);
     }
   };
+  check(!processor.generator().running(), "engine does not auto-start");
   processor.setTransportPlaying(false);
   setGenerate(false);
   renderFor(processor, 4, kBlock);
@@ -190,6 +191,30 @@ int main() {
     setGenerate(false);
     processor.panic();
     renderFor(processor, 300, kBlock);
+  }
+
+  // ---- randomisation ---------------------------------------------------
+  {
+    const acna::VoiceConfig before = processor.voiceConfig(3);
+    processor.randomiseVoice(3, 1.0f);
+    const acna::VoiceConfig after = processor.voiceConfig(3);
+    std::printf("  randomise voice 4: harm %.2f -> %.2f, pan %.2f -> %.2f\n",
+                before.harmonics, after.harmonics, before.pan, after.pan);
+    check(after.model == before.model, "randomise keeps the model");
+    check(after.role == before.role, "randomise keeps the role");
+    check(after.harmonics >= 0.0f && after.harmonics <= 1.0f, "harmonics in range");
+    check(after.pan >= -1.0f && after.pan <= 1.0f, "pan in range");
+    check(after.harmonics != before.harmonics || after.pan != before.pan ||
+              after.timbre != before.timbre,
+          "randomise changes the sound");
+
+    const uint32_t seedBefore = processor.generator().seed();
+    processor.randomiseAll();
+    check(processor.generator().seed() != seedBefore,
+          "randomise all rolls a new seed");
+    const acna::VoiceConfig voice0 = processor.voiceConfig(0);
+    check(voice0.harmonics >= 0.0f && voice0.harmonics <= 1.0f,
+          "all voices stay in range");
   }
 
   std::printf("-----------------------------\n");

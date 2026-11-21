@@ -2,18 +2,17 @@
 
 **Autonomous generative music workstation — 16-voice Plaits-based synthesis engine.**
 
-This repository contains the C++ engine, the JUCE standalone application and VST3 instrument, and
-the offline verification tooling described in the ACNA PLAITBOX technical specification.
+This repository contains the C++ engine, the autonomous generation system, the JUCE standalone
+application and VST3 instrument, and the offline verification tooling described in the ACNA PLAITBOX
+technical specification.
 
-Current state: **M1 complete.** The engine runs inside a JUCE 9 standalone application and a VST3
-instrument, with a playable 16-voice editor, MIDI routing, host automation of the master gain, and
-plugin state save/restore. The VST3 passes pluginval at strictness 10 — including editor automation,
-background-thread state and parameter fuzzing. All 16 product models are verified, the engine renders
-at full float precision through a band-limited resampler, and the control/audio boundary is lock-free
-(event queue + tear-free parameter snapshots). A 16-voice engine sustains roughly **12× realtime on
-one core at 48 kHz**, with flat memory over long runs.
+Current state: **M2 complete.** The instrument now composes: a musical-intent layer drives Euclidean
+patterns, evolving motifs, harmonic drift and per-voice polymeter, scheduled with sample accuracy into
+the 16 Plaits voices. It runs in a console-style standalone application and VST3 instrument whose
+layout follows the hardware product direction, and it passes pluginval at strictness 10 including
+editor automation, background-thread state and parameter fuzzing.
 
-![ACNA PLAITBOX M1 editor](docs/editor-m1.png)
+![ACNA PLAITBOX console](docs/editor-m2.png)
 
 ---
 
@@ -22,27 +21,26 @@ one core at 48 kHz**, with flat memory over long runs.
 | Area | Status |
 | --- | --- |
 | Vendored Mutable Instruments Plaits DSP (portable subset) | Done |
-| MSVC / CMake desktop portability patches | Done |
-| `PlaitsAdapter` (engine ownership, parameter mapping, gate handling, resampling) | Done |
-| Float output path (no 16-bit DAC quantisation) | Done |
-| Kaiser-windowed sinc resampler, engine clock → host rate (8–384 kHz) | Done |
-| `VoiceInstance` / `VoiceManager` (16 voices, pan, level, mute/solo, tails) | Done |
-| Lock-free note event queue (SPSC) | Done |
-| Tear-free parameter snapshots (seqlock) | Done |
-| Model catalog (product model index → upstream engine slot) | Done |
-| **JUCE 9 standalone application** | **Done** |
-| **VST3 instrument, pluginval strictness 10** | **Done** |
-| **16-voice editor: model, level, pan, mute/solo, drone mode** | **Done** |
-| **MIDI routing (voice-per-channel or round robin), on-screen keyboard** | **Done** |
-| **Plugin state save/restore, master gain automation, safety limiter** | **Done** |
+| Float output path, band-limited sinc resampler, exact 440 Hz tuning | Done |
+| 16 independent voices with pan, level, mute/solo and tail retirement | Done |
+| Lock-free event queue + tear-free parameter snapshots | Done |
+| **Autonomous generation engine (intent, patterns, motifs, evolution)** | **Done** |
+| **Sample-accurate event scheduling inside the block** | **Done** |
+| **Euclidean rhythms, polymeter, harmonic drift, swing** | **Done** |
+| **Console UI: navigation, live visualiser, 16-voice surface, inspector** | **Done** |
+| **Host automation for every generation parameter** | **Done** |
+| JUCE 9 standalone application | Done |
+| VST3 instrument, pluginval strictness 10 | Done |
+| Plugin state save/restore (voices + generator seed) | Done |
 | Offline WAV writer | Done |
-| `acna_render_models` — per-model audio verification with pass/fail | Done |
+| `acna_generate` — offline render of the generative engine | Done |
+| `acna_render_models` — per-model audio verification | Done |
 | `acna_bench` — 16-voice realtime factor / CPU measurement | Done |
-| `acna_demo` — reproducible 16-voice ensemble render | Done |
+| `acna_demo` — fixed-pattern 16-voice ensemble render | Done |
 | `acna_soak` — long-duration stability / memory-growth test | Done |
-| `acna_dsp_tests` — 3,192 headless checks running under CTest | Done |
-| `acna_plugin_smoke` — headless processor/state/MIDI test | Done |
-| Generative engine, Chronicle, export | Planned (M2–M5) |
+| `acna_dsp_tests` — 3,328 headless checks under CTest | Done |
+| `acna_plugin_smoke` — headless processor, MIDI, generation and state test | Done |
+| Capture, composition, arrangement, export | Planned (M4–M5) |
 
 ---
 
@@ -56,7 +54,7 @@ automatically at configure time (pinned URL + SHA-256); there is nothing to inst
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release -j 8
 
-# Run the standalone application
+# Run the standalone application (generation starts immediately)
 build\AcnaPlaitbox_artefacts\Release\Standalone\ACNA PLAITBOX.exe
 
 # The VST3 bundle
@@ -72,14 +70,14 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DACNA_BUILD_PLUGIN=OFF
 Tests and offline tools:
 
 ```powershell
-# DSP suite + 20 s soak + headless plugin test
+# DSP suite + 20 s soak + headless plugin/generation test
 ctest --test-dir build -C Release --output-on-failure
+
+# Render the generative engine offline (wav, seconds, bpm, seed)
+build\Release\acna_generate.exe renders\generative_demo.wav 90 96 305419896
 
 # Verify every synthesis model and render WAVs to ./renders
 build\Release\acna_render_models.exe renders 4
-
-# Render a 60 s 16-voice ensemble demo
-build\Release\acna_demo.exe renders\ensemble_demo.wav 60
 
 # Measure the 16-voice engine (60 seconds of audio)
 build\Release\acna_bench.exe 60
@@ -89,107 +87,121 @@ build\Release\acna_soak.exe --seconds 3600
 ```
 
 macOS / Linux use the same commands with the default generator
-(`cmake -S . -B build && cmake --build build -j`). The plugin formats are selected in
-`CMakeLists.txt` (`FORMATS VST3 Standalone`); add `AU` for macOS builds.
+(`cmake -S . -B build && cmake --build build -j`). Plugin formats are selected in `CMakeLists.txt`
+(`FORMATS VST3 Standalone`); add `AU` for macOS builds.
+
+---
+
+## The generative engine (M2)
+
+The generator is a separate layer that knows nothing about Plaits. It pushes timestamped note events
+into the voice queues; the voices execute them **at the exact sample** inside the audio block.
+
+### Musical intent (FR-03 level 1)
+
+| Control | Effect |
+| --- | --- |
+| Key / Scale | Root note and one of 10 scales (major, modes, harmonic minor, pentatonics, whole tone) |
+| Density | Event frequency: Euclidean pulses for bass/percussion, rest probability for melody |
+| Energy | Velocity, accents and register |
+| Complexity | Melodic subdivision (8ths vs 16ths) and ornamentation |
+| Evolution | Mutation rate of motifs and rhythms per pattern cycle |
+| Stability | Pulls mutated motifs back toward their original shape |
+| Harmonic Drift | How often the harmonic root moves around the scale |
+| Swing | Delays off-beat steps for a shuffled feel |
+| Tempo | 40–220 BPM standalone; host tempo takes over in a DAW |
+
+### Composition and pattern layers (FR-03 levels 2–4)
+
+* **Roles**: each voice has a musical role — drone, texture, bass, chord, melody, lead, percussion,
+  experimental — and the generator writes material appropriate to it.
+* **Euclidean layers**: bass and percussion use Euclidean pulse distributions over 16 steps.
+* **Polymeter**: voices have independent pattern lengths (16, 12, 11, 15, 24, 28, 32, 64 steps), so
+  the ensemble drifts instead of looping in lockstep.
+* **Motifs**: melodic voices walk a stored motif; each pattern cycle mutates one interval, and
+  `Stability` pulls it back toward the original.
+* **Harmonic movement**: a shared harmonic root steps around the scale every few bars, driven by
+  `Harmonic Drift`.
+* **Deterministic recall**: everything derives from a session seed, saved with the plugin state. The
+  same seed, intent and tempo reproduce the same material.
+
+### Console UI
+
+The editor faces the hardware product rather than a plugin window:
+
+* top navigation (Generate / Capture / Compose / Arrange / Mix / Export — only Generate is live in M2)
+* live generation visualiser with tempo/bar/step readout and transport LEDs
+* left-hand generation controls and key/scale selection
+* right-hand session panel, voice inspector and engine telemetry (voices, CPU, peak, master)
+* 16-voice console: level knob, illuminated pad, activity glow, click to select, shift-click to mute
+* transport: Generate, Play/Pause, New Seed, plus M4 placeholders for Capture and Develop
 
 ---
 
 ## Verified results (this machine, Release, MSVC 19.44, x64)
 
-All 16 models render audio with finite, in-range output:
+All 16 models render audio with finite, in-range output (see `acna_render_models` output in
+`renders/`). Engine benchmarks:
 
 ```
-#   model              bank   slot       peak        rms  status
-0   Virtual Analogue   A         8     0.5281    0.09687  OK
-1   Waveshaping        A         9     0.3299    0.07496  OK
-2   FM                 A        10     0.5832    0.12123  OK
-3   Grain / Formant    A        11     0.4130    0.07703  OK
-4   Additive           A        12     0.7203    0.10555  OK
-5   Wavetable          A        13     0.4564    0.05799  OK
-6   Chord              A        14     0.6619    0.15830  OK
-7   Speech             A        15     0.5317    0.05490  OK
-8   Granular           B        16     0.6127    0.04822  OK
-9   Filtered Noise     B        17     0.7098    0.10963  OK
-10  Particle           B        18     0.4219    0.02047  OK
-11  String             B        19     0.4009    0.02524  OK
-12  Modal              B        20     0.9031    0.05775  OK
-13  Bass Drum          B        21     0.6828    0.10133  OK
-14  Snare Drum         B        22     0.4755    0.03797  OK
-15  Hi-hat             B        23     0.5493    0.04436  OK
-```
+16 voices, all models, continuous retriggering
+Realtime factor  : 11.1x
+One core usage   : 9.0 %
 
-16 voices, all models, continuous retriggering:
-
-```
-Realtime factor  : 11.6x
-One core usage   : 8.6 %
-```
-
-Soak run (120 s audio, 100 events/s, parameter and model changes every 250 ms):
-
-```
+Soak: 120 s audio, 100 events/s, parameter and model churn
 Realtime factor  : 14.3x
 Dropped events   : 0
 Memory growth    : 0.01 MB after warm-up
 Result           : PASS
 ```
 
-Plugin validation (pluginval 1.x, strictness 10, VST3, Windows x64):
+Generative render (`acna_generate`, 60 s at 96 BPM):
 
 ```
-Open plugin (cold/warm) · Plugin info · Programs · Editor · Open editor whilst processing ·
-Audio processing · Non-releasing audio processing · Plugin state · State restoration ·
-Automation · Editor automation · Automatable parameters · Parameters · Background thread state ·
-Parameter thread safety · Basic bus · Fuzz parameters      →  SUCCESS
+Notes emitted    : ~1,900 across 16 voices
+Bars             : 24
+Peak             : 0.64 (after 0.8 master trim)
+Result           : OK
 ```
 
-There is still ample headroom for effects, modulation, capture and the generative engine, and the
-resampler is the obvious place to buy more (see below). Numbers should be re-measured on each target
-platform before publishing performance claims.
+Plugin validation (pluginval 1.x, strictness 10, VST3, Windows x64): **SUCCESS** — cold/warm open,
+editor, editor automation, audio processing, state restore, background-thread state, parameter thread
+safety and parameter fuzzing.
 
-### Listen to it
+### Listen
 
-`acna_demo` renders a reproducible 60-second ensemble using all 16 models, a pentatonic scale and a
-simple stepped pattern generator (a placeholder for the M2 generative engine):
-
-```
-renders/ensemble_demo.wav   (48 kHz, stereo, 32-bit float)
-```
+* `renders/generative_demo.wav` — 60 s of the autonomous engine
+* `renders/ensemble_demo.wav` — the fixed-pattern M0 demo for comparison
+* `renders/model_00…15_*.wav` — isolated model verification renders
 
 ---
 
-## Using the M1 instrument
+## Using the instrument
 
-**Voices.** Each of the 16 cards is an independent Plaits instance: model selector, level, pan,
-mute, solo and a `DRONE` switch. `DRONE` maps to `GateMode::Sustained`: the Plaits low-pass gate is
-bypassed and the voice free-runs, which is what you want for pads, textures and drones. With `DRONE`
-off, note-on edges trigger the internal decay envelope and LPG like the hardware.
+**Transport.** In the standalone the generator starts running as soon as the app opens. `PLAY` /
+`PAUSE` controls it. In a DAW the host transport drives generation, and the UI transport can audition
+while the host is stopped. `GENERATE` mutes the generator without stopping MIDI input; `SEED` rolls new
+material.
 
-**MIDI.**
+**MIDI.** Incoming notes play through the same engine as the generator:
 
-* `ROUND ROBIN` (default) spreads incoming notes across all enabled voices, so a keyboard or a MIDI
-  clip plays the whole ensemble as a polysynth.
-* `VOICE PER CHANNEL` routes MIDI channel *n* to voice *n* — sixteen independent instruments in one
-  plugin, one per channel.
-* The on-screen keyboard feeds the same path as host MIDI, which makes the standalone app instantly
-  playable.
-* `PANIC` sends all-notes-off to every voice.
+* `ROUND ROBIN` spreads notes across all enabled voices (polysynth behaviour).
+* `VOICE PER CHANNEL` routes MIDI channel *n* to voice *n* — sixteen instruments in one plugin.
+* The on-screen keyboard feeds the same path.
 
-**Master.** Gain is a host-automatable parameter (−24…+6 dB, default −6 dB) followed by a safety
-limiter. The engine is float and some models legitimately exceed unity, so the limiter protects the
-host without touching the voices.
+**Voices.** Click a pad (or drag a knob) to select a voice; the inspector edits its model, role,
+harmonics, timbre, morph, decay, colour, pan, mute, solo and drone mode. Shift-click a pad to mute.
 
-**State.** Plugin state stores the master parameter, MIDI mode, and the complete configuration and
-mute/solo state of all 16 voices. It is versioned (`stateVersion`) for future migration.
+**Master.** Host-automatable gain (−24…+6 dB, default −6 dB) into a safety limiter; individual models
+may exceed unity on the float bus, which is normal.
 
-### Known M1 limits
+### Known M2 limits
 
-* Per-voice parameters are not host-automatable yet (master gain is). The audio-side update path is
-  already lock-free, so exposing 16×N parameters is a mechanical change for M2/M6.
-* No sequencer, arpeggiator or generative engine yet — that is M2.
-* No multi-output bus layout; each voice is mixed to the stereo master.
-* The editor is fixed-size (980×706) and not yet DPI-adaptive in layout beyond JUCE's scaling.
-* The `Wavetable` and `Speech` models use their built-in fallback data (see engine notes below).
+* Tab pages other than Generate are placeholders (Capture/Compose/Arrange are M4–M5).
+* Per-voice parameters are not host-automatable yet; master and all generation parameters are.
+* No multi-output buses, MIDI export, or capture yet.
+* Pattern evolution is bar-quantised; phrase-level composition and motif lineage (M3) are next.
+* The editor is fixed-size (1200×800) and relies on JUCE's DPI scaling.
 
 ---
 
@@ -197,33 +209,36 @@ mute/solo state of all 16 voices. It is versioned (`stateVersion`) for future mi
 
 ```
 acna-plaitbox/
-├── CMakeLists.txt                Engine, tools, tests + JUCE plugin/standalone targets
+├── CMakeLists.txt                Engine, generator, tools, tests + JUCE targets
 ├── README.md
 ├── THIRD_PARTY_NOTICES.md
-├── docs/
-│   └── editor-m1.png             M1 editor screenshot
+├── docs/editor-m2.png            Console UI screenshot
 ├── Source/
 │   ├── Core/
 │   │   ├── Types.h               Voice roles, gate modes, VoiceConfig, model constants
 │   │   ├── ModelCatalog.cpp      Product model index -> upstream engine slot
 │   │   ├── SpscQueue.h           Lock-free single-producer/consumer ring buffer
 │   │   ├── ParameterPublisher.h  Seqlock parameter snapshots for the audio thread
-│   │   └── WavWriter.{h,cpp}     Dependency-free WAV writer (offline render / export)
+│   │   └── WavWriter.{h,cpp}     Dependency-free WAV writer
 │   ├── DSP/
-│   │   ├── PlaitsAdapter.{h,cpp}   One Plaits instance: params, gate, clock, resampler
-│   │   ├── VoiceInstance.{h,cpp}   Voice: event intake, parameters, level/pan, tails
+│   │   ├── PlaitsAdapter.{h,cpp}   Plaits instance: params, gate, clock, resampler
+│   │   ├── VoiceInstance.{h,cpp}   Events with sample offsets, params, level/pan, tails
 │   │   └── VoiceManager.{h,cpp}    16 voices, mix, mute/solo, activity reporting
+│   ├── Generation/
+│   │   ├── Musical.{h,cpp}         Scales, musical intent, Euclidean rhythms, RNG
+│   │   └── GenerativeEngine.{h,cpp} Clock, patterns, motifs, evolution, scheduling
 │   └── Plugin/
-│       ├── PluginProcessor.{h,cpp} JUCE glue: MIDI routing, master stage, state
-│       └── PluginEditor.{h,cpp}    16-voice editor, keyboard, meters
+│       ├── PluginProcessor.{h,cpp} MIDI routing, transport, parameters, state
+│       └── PluginEditor.{h,cpp}    Console UI (look and feel, visualiser, strips)
 ├── Tools/
-│   ├── render_models/main.cpp   Per-model audio verification (exit code 1 on failure)
-│   ├── demo/main.cpp            Reproducible 16-voice ensemble demo
+│   ├── generate/main.cpp        Offline generative render
+│   ├── render_models/main.cpp   Per-model audio verification
+│   ├── demo/main.cpp            Fixed-pattern 16-voice demo
 │   ├── bench/main.cpp           16-voice offline benchmark
-│   ├── soak/main.cpp            Long-duration stability and memory test
-│   └── plugin_smoke/main.cpp    Headless processor / MIDI / state test
+│   ├── soak/main.cpp            Long-duration stability test
+│   └── plugin_smoke/main.cpp    Headless processor / MIDI / generation / state test
 ├── Tests/
-│   └── dsp_tests.cpp            Headless engine test suite (CTest)
+│   └── dsp_tests.cpp            Engine + generator test suite (CTest)
 └── third_party/
     └── eurorack/                Mutable Instruments plaits + stmlib (sparse checkout, MIT)
         └── ACNA_MODIFICATIONS.md
@@ -231,101 +246,46 @@ acna-plaitbox/
 
 ---
 
-## Architecture notes that constrain everything else
-
-These were discovered while porting the firmware DSP and are load-bearing decisions.
+## Architecture notes
 
 ### 1. The Plaits engine clock is not quite 48 kHz
 
-`plaits/dsp/dsp.h` compiles the engine for 48 kHz (`kSampleRate`), but its pitch reference is derived
-from the hardware's real I²S frame clock, `kCorrectedSampleRate = 47872.34 Hz`. Consuming engine
-samples at 48000 puts every voice **4.6 cents sharp** — a defect a mastering engineer would hear.
+`plaits/dsp/dsp.h` compiles the engine for 48 kHz, but its pitch reference derives from the hardware
+I²S clock (`kCorrectedSampleRate = 47872.34 Hz`). Consuming samples at 48000 would put every voice
+4.6 cents sharp. The adapter renders 12-sample control blocks and resamples from 47872.34 Hz to the
+host rate with a 24-tap Kaiser-windowed sinc kernel. A4 measures 440.00 Hz at 44.1/48/96/192 kHz.
 
-The adapter renders 12-sample control blocks (the hardware's `kBlockSize`, which envelope timing is
-calibrated for) and resamples from **47872.34 Hz** to the host rate with a 24-tap Kaiser-windowed
-sinc kernel (256 fractional phases, cutoff follows the downsampling ratio so nothing aliases).
-Measured A4 is 440.00 Hz at 44.1, 48, 96 and 192 kHz, covered by regression tests.
+### 2. Sixteen voices are sixteen synthesis instances
 
-Cost: the resampler is currently the single largest CPU term (~24 MACs per engine channel per output
-sample). If more headroom is needed, move resampling to the master bus, or run per-voice kernels
-only for voices that have their own output bus.
+Each voice owns a complete `plaits::Voice` and its own 32 KB scratch allocator. Only immutable lookup
+tables are shared. A voice is an instrument, not a MIDI note.
 
-### 2. Sixteen voices are sixteen full synthesis instances
+### 3. Upstream has 24 engine slots; the product exposes 16
 
-Each voice owns a complete `plaits::Voice` with all engines and its own 32 KB scratch allocator
-block. Nothing is shared except immutable lookup tables in `resources.cc` (read-only, ~380 KB).
-This is exactly the product model: a voice is an instrument, not a MIDI note.
+The 16 original models occupy slots 8..23; `ModelCatalog.cpp` maps product models 0..15 onto them in
+the specification's bank A/B order.
 
-### 3. Upstream exposes 24 engine slots; the product exposes 16
+### 4. Audio is float end to end
 
-The current firmware register holds 24 engines (the 16 original models plus 8 added later).
-The 16 original models occupy **slots 8..23**. `ModelCatalog.cpp` maps product model `0..15` to
-slots `8..23`, preserving the bank A / bank B ordering in the specification. The extra engines can
-be surfaced later without touching the adapter.
+The adapter calls `Voice::RenderFloat` (added upstream, documented) so voices sum at full float
+precision. Models may exceed 0 dBFS; the plugin limiter owns the output.
 
-Selection uses Plaits' own hysteresis quantizer (`patch.engine` is the engine index, not a
-normalised 0..1 value — the firmware UI increments it directly).
+### 5. Event timing is sample accurate
 
-### 4. Float output path
+`VoiceEvent` carries a sample offset. `VoiceInstance::render` sorts the block's events, renders the
+DSP in segments between them, and applies gate changes exactly where they belong. The generator
+computes those offsets from the step grid and swing, so timing does not quantise to block boundaries.
 
-The hardware voice returns signed 16-bit frames (`Voice::Frame`) because that is what its DAC takes.
-For the workstation, the adapter calls an added `Voice::RenderFloat` (`Voice::FloatFrame`) that runs
-the identical synthesis, LPG and limiter but stops one step earlier: instead of quantising to int16,
-it scales the same fixed-point-domain signal to float. No dither, no −96 dBFS quantisation floor, and
-voices sum in full float precision.
+### 6. Everything is lock-free across the control/audio boundary
 
-Because the hardware path relies on `Clip16` for inter-sample peaks, individual models may exceed
-0 dBFS on the float bus (Modal, for example). That is normal float-engine behaviour; the plugin's
-master limiter owns that, not the voices.
+Notes travel through an SPSC queue, parameters through a seqlock snapshot, and state flows back via
+atomics. The audio thread never locks, allocates, or blocks; a full queue drops events rather than
+stalling.
 
-### 5. User-wavetable / speech data lives in flash on the hardware
+### 7. The generator is independent of Plaits
 
-`plaits/user_data.h` reads a flash slot at `0x08007000`. Portable builds compile with `TEST`,
-which replaces it with a null accessor: the Wavetable engine falls back to its internal wave
-selection and the Speech engine uses its built-in SAM/naive synthesis paths. Both were verified
-audible. Factory user-wavetable banks are a later content task.
-
-### 6. Gate modes map to hardware behaviour
-
-* `GateMode::Enveloped` → `trigger_patched = true`: rising gate edges retrigger the internal decay
-  envelope and the low-pass gate. Correct for plucks, percussion, melodic lines.
-* `GateMode::Sustained` → `trigger_patched = false`: the LPG is bypassed and the voice runs
-  continuously. Because nothing in the DSP closes a bypassed gate, the voice layer owns the
-  note-off ramp for drones (a 20 ms level fade), otherwise a drone would never stop.
-
-Note the hardware delays triggers by ~1 ms; the voice layer enforces a 10 ms minimum gate.
-
-### 7. The generative engine must not know about Plaits
-
-`VoiceInstance` exposes only `noteOn` / `noteOff` / parameter updates. The sequencer, evolution
-controller and MIDI input all target that surface, so additional synthesis backends can be added
-behind it without touching musical intelligence — as required by the specification.
-
-### 8. The plugin layer is thin on purpose
-
-`PluginProcessor` converts MIDI to the same calls the offline tools use; it contains no synthesis
-or routing logic beyond voice selection. That is why the whole engine is testable without a DAW
-(`acna_dsp_tests`, `acna_soak`) and why the plugin glue has its own headless test
-(`acna_plugin_smoke`) plus pluginval coverage.
-
----
-
-## Threading
-
-The control/audio boundary is lock-free:
-
-| Direction | Mechanism |
-| --- | --- |
-| Control → audio (notes) | `SpscQueue<VoiceEvent, 64>` per voice, applied at block start |
-| Control → audio (parameters) | `ParameterPublisher` seqlock; whole `DspParameters` snapshots |
-| Audio → control (state) | atomics (`active`, `peak`, `gateOpen`, dropped-event counter) |
-
-The audio thread never locks, allocates, touches disk or blocks. If the event queue is full the
-producer is rejected and the drop is counted — the audio callback is never stalled. A two-thread
-stress test asserts that parameter snapshots are never observed torn.
-
-Still to do before M2: sample-accurate event timestamps (the queue currently applies events at block
-boundaries) and per-voice host parameters.
+`GenerativeEngine` sees voices only as roles and note sinks. A different synthesis backend can be
+added behind `VoiceInstance` without touching musical intelligence.
 
 ---
 
@@ -333,10 +293,10 @@ boundaries) and per-voice host parameters.
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
-| M0 | Portable DSP, adapter, voice manager, float path, resampler, lock-free boundary, verification, soak, licensing | **Complete** |
+| M0 | Portable DSP, adapter, voice manager, float path, resampler, lock-free boundary, verification, soak | **Complete** |
 | M1 | JUCE standalone + VST3, editor, MIDI routing, plugin state, automation, pluginval | **Complete** |
-| M2 | Groovebox sequencer, Euclidean/pattern generation, sample-accurate scheduler | Next |
-| M3 | Musical memory, motif lineage, evolution controller, eternal mode | Planned |
+| M2 | Autonomous generator, Euclidean/pattern/motif engine, sample-accurate scheduler, console UI | **Complete** |
+| M3 | Musical memory, motif lineage, evolution controller, eternal mode, phrase structure | Next |
 | M4 | Chronicle capture, rolling buffer, bookmarks, frozen branches | Planned |
 | M5 | Arrangement, MIDI/stem/audio export, sample packs, project archives | Planned |
 | M6 | Optimisation, cross-platform, host compatibility, installers | Planned |
@@ -345,16 +305,14 @@ boundaries) and per-voice host parameters.
 
 ## Licensing
 
-**Plaits and stmlib** are MIT licensed by Emilie Gillet / Mutable Instruments. The original copyright
-notices are preserved in `third_party/eurorack`, every local modification is documented in
+**Plaits and stmlib** are MIT licensed by Emilie Gillet / Mutable Instruments. Notices are preserved
+in `third_party/eurorack`, modifications are documented in
 `third_party/eurorack/ACNA_MODIFICATIONS.md`, and full attribution is in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 **JUCE 9** is dual-licensed under AGPLv3 and the commercial JUCE licence. It is fetched at configure
-time and not committed to this repository. Shipping a closed-source ACNA PLAITBOX requires a JUCE
-commercial licence; shipping under AGPLv3 requires publishing the complete corresponding source.
-This decision has product and legal consequences and should be made deliberately — see the JUCE
-licensing FAQ.
+time and not committed. Shipping a closed-source ACNA PLAITBOX requires a commercial JUCE licence;
+shipping under AGPLv3 requires publishing the complete corresponding source.
 
 PLAITBOX is an independent ACNA product. It is **not** an official Mutable Instruments product and
 does not use Mutable Instruments trademarks. The licence for ACNA's own source code is not yet

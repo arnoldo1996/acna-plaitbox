@@ -6,6 +6,9 @@
 
 #include "PluginProcessor.h"
 
+// Console-style editor: top navigation, generation visualiser, 16-voice
+// console surface and a selected-voice inspector. All implementation details
+// live in the .cpp behind a pimpl so the header stays stable.
 class AcnaPlaitboxAudioProcessorEditor : public juce::AudioProcessorEditor,
                                          private juce::Timer {
  public:
@@ -18,25 +21,9 @@ class AcnaPlaitboxAudioProcessorEditor : public juce::AudioProcessorEditor,
  private:
   void timerCallback() override;
 
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
   AcnaPlaitboxAudioProcessor& processor_;
-
-  juce::Label titleLabel_;
-  juce::Label subtitleLabel_;
-  juce::Label masterLabel_;
-  juce::Label statusLabel_;
-
-  juce::Slider masterGain_;
-  juce::ComboBox midiMode_;
-  juce::TextButton panicButton_{"PANIC"};
-  juce::MidiKeyboardComponent keyboard_;
-
-  juce::OwnedArray<juce::Component> cards_;
-
-  std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> masterAttachment_;
-  std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> midiAttachment_;
-
-  float peak_ = 0.0f;
-  float peakDecay_ = 0.0f;
 
   JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(AcnaPlaitboxAudioProcessorEditor)
 };

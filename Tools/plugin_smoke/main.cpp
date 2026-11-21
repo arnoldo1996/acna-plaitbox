@@ -62,6 +62,17 @@ int main() {
   processor.setPlayConfigDetails(0, 2, kRate, kBlock);
   processor.prepareToPlay(kRate, kBlock);
 
+  // The headless console target counts as a non-host context, so the engine
+  // auto-starts. Take manual control for the deterministic MIDI tests.
+  auto setGenerate = [&processor](bool on) {
+    if (auto* parameter = processor.parameters().getParameter("generate")) {
+      parameter->setValueNotifyingHost(on ? 1.0f : 0.0f);
+    }
+  };
+  processor.setTransportPlaying(false);
+  setGenerate(false);
+  renderFor(processor, 4, kBlock);
+
   // ---- silence before any note -----------------------------------------
   {
     const float peak = renderFor(processor, 8, kBlock);
@@ -145,6 +156,40 @@ int main() {
       finite = finite && std::isfinite(buffer.getReadPointer(0)[i]);
     }
     check(finite, "mono layout renders finite audio");
+  }
+
+  // ---- autonomous generation -------------------------------------------
+  {
+    setGenerate(true);
+    processor.setTransportPlaying(true);
+    const uint64_t before = processor.generator().notesEmitted();
+
+    juce::AudioBuffer<float> buffer(2, kBlock);
+    float peak = 0.0f;
+    for (int block = 0; block < 400; ++block) {  // ~2.1 s
+      buffer.clear();
+      juce::MidiBuffer midi;
+      processor.processBlock(buffer, midi);
+      for (int ch = 0; ch < 2; ++ch) {
+        const float* data = buffer.getReadPointer(ch);
+        for (int i = 0; i < kBlock; ++i) {
+          peak = std::max(peak, std::fabs(data[i]));
+        }
+      }
+    }
+
+    const uint64_t emitted = processor.generator().notesEmitted();
+    std::printf("  generator: %llu notes, peak %.4f, bar %d\n",
+                static_cast<unsigned long long>(emitted - before), peak,
+                processor.generator().currentBar());
+    check(emitted > before, "generator emits notes");
+    check(peak > 1.0e-3f, "generator produces audio");
+    check(processor.generator().currentBar() > 0, "generator advances bars");
+
+    processor.setTransportPlaying(false);
+    setGenerate(false);
+    processor.panic();
+    renderFor(processor, 300, kBlock);
   }
 
   std::printf("-----------------------------\n");

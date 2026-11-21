@@ -11,6 +11,8 @@
 
 #include "Core/Types.h"
 #include "DSP/VoiceManager.h"
+#include "Generation/GenerativeEngine.h"
+#include "Generation/Musical.h"
 
 // JUCE glue around the ACNA engine.
 //
@@ -65,6 +67,18 @@ class AcnaPlaitboxAudioProcessor : public juce::AudioProcessor {
   void setMidiMode(int mode);
   int midiMode() const;
 
+  // ---- generation -------------------------------------------------------
+  acna::GenerativeEngine& generator() { return generator_; }
+  const acna::GenerativeEngine& generator() const { return generator_; }
+
+  // The intent shown in the UI. Built from the automatable parameters.
+  acna::MusicalIntent musicalIntent() const;
+
+  void setTransportPlaying(bool playing);
+  bool transportPlaying() const {
+    return standaloneTransport_.load(std::memory_order_relaxed);
+  }
+  void toggleTransport();
   void panic();
   float outputPeak() const { return outputPeak_.load(std::memory_order_relaxed); }
   double cpuUsage() const { return loadMeasurer_.getLoadAsProportion(); }
@@ -75,11 +89,19 @@ class AcnaPlaitboxAudioProcessor : public juce::AudioProcessor {
   int routeNoteOn(int channel);
   void handleMidiMessage(const juce::MidiMessage& message);
   void applyDefaultVoiceSetup();
+  acna::MusicalIntent buildIntentFromParameters() const;
+  void advanceGenerator(const juce::AudioBuffer<float>& buffer);
 
   acna::VoiceManager voiceManager_;
+  acna::GenerativeEngine generator_;
   juce::AudioProcessorValueTreeState parameters_;
   juce::MidiKeyboardState keyboardState_;
   juce::AudioProcessLoadMeasurer loadMeasurer_;
+
+  std::atomic<bool> standaloneTransport_{false};
+  acna::MusicalIntent lastSentIntent_{};
+  bool intentValid_ = false;
+  double lastTempo_ = 0.0;
 
   std::vector<float> interleaved_;
   juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> masterGain_;

@@ -25,6 +25,7 @@ struct VoiceEvent {
   float note = 60.0f;
   float velocity = 1.0f;
   float duration = 0.0f;  // 0 = held until NoteOff
+  int sampleOffset = 0;   // position inside the next rendered block
 };
 
 // One independent music-making voice: a Plaits synthesis instance plus its
@@ -52,9 +53,14 @@ class VoiceInstance {
 
   // Queues a note. Returns false if the event queue is full (the audio thread
   // is not keeping up, or events are being produced faster than audio runs).
-  bool noteOn(float midiNote, float velocity, float durationSeconds = 0.0f);
-  bool noteOff();
-  bool allNotesOff();
+  // `sampleOffset` positions the event inside the next rendered block, which is
+  // how the scheduler gets sample-accurate timing.
+  bool noteOn(float midiNote,
+              float velocity,
+              float durationSeconds = 0.0f,
+              int sampleOffset = 0);
+  bool noteOff(int sampleOffset = 0);
+  bool allNotesOff(int sampleOffset = 0);
 
   // Renders this voice into an interleaved buffer (adds to it).
   void render(float* interleaved,
@@ -67,6 +73,7 @@ class VoiceInstance {
   bool gateOpen() const { return gateOpen_.load(std::memory_order_acquire); }
   float peak() const { return peak_.load(std::memory_order_relaxed); }
   float currentPan() const { return audioParams_.pan; }
+  const DspParameters& audioParameters() const { return audioParams_; }
   VoiceStatus status() const;
 
   uint32_t droppedEvents() const {
@@ -82,6 +89,12 @@ class VoiceInstance {
   void handleEvent(const VoiceEvent& event);
   void syncParameters();
   void applyToDsp(const DspParameters& parameters);
+  void renderChunk(float* interleaved,
+                   int startSample,
+                   int numFrames,
+                   int numChannels,
+                   float gainLeft,
+                   float gainRight);
 
   PlaitsAdapter dsp_;
   VoiceConfig config_;
@@ -106,6 +119,7 @@ class VoiceInstance {
   int idleSamples_ = 0;
   float velocityGain_ = 1.0f;
   float levelSmoothed_ = 0.0f;
+  float blockPeak_ = 0.0f;
   int64_t samplesSinceStart_ = 0;
 };
 

@@ -8,10 +8,21 @@
 namespace {
 constexpr const char* kMasterGainId = "masterGain";
 constexpr const char* kMidiModeId = "midiMode";
+constexpr const char* kGenerateId = "generate";
+constexpr const char* kTempoId = "tempo";
+constexpr const char* kDensityId = "density";
+constexpr const char* kEnergyId = "energy";
+constexpr const char* kComplexityId = "complexity";
+constexpr const char* kStabilityId = "stability";
+constexpr const char* kEvolutionId = "evolution";
+constexpr const char* kSwingId = "swing";
+constexpr const char* kRootId = "root";
+constexpr const char* kScaleId = "scale";
+constexpr const char* kHarmonicDriftId = "harmonicDrift";
 constexpr const char* kVoiceTreeType = "VOICE";
 constexpr const char* kVoicesTreeType = "VOICES";
 constexpr const char* kRootTreeType = "ACNA_PLAITBOX";
-constexpr int kStateVersion = 1;
+constexpr int kStateVersion = 2;
 
 const acna::VoiceRole kDefaultRoles[acna::kMaxVoices] = {
     acna::VoiceRole::Drone,        acna::VoiceRole::Texture,
@@ -66,6 +77,48 @@ AcnaPlaitboxAudioProcessor::createLayout() {
       juce::ParameterID{kMidiModeId, 1}, "MIDI Mode",
       juce::StringArray{"Voice per channel", "Round robin"}, 1));
 
+  // ---- generation ------------------------------------------------------
+  layout.add(std::make_unique<juce::AudioParameterBool>(
+      juce::ParameterID{kGenerateId, 1}, "Generate", true));
+
+  juce::NormalisableRange<float> tempoRange(40.0f, 220.0f, 0.1f);
+  tempoRange.setSkewForCentre(120.0f);
+  layout.add(std::make_unique<juce::AudioParameterFloat>(
+      juce::ParameterID{kTempoId, 1}, "Tempo", tempoRange, 120.0f));
+
+  auto percent = [] {
+    juce::NormalisableRange<float> range(0.0f, 100.0f, 0.1f);
+    return range;
+  };
+
+  layout.add(std::make_unique<juce::AudioParameterFloat>(
+      juce::ParameterID{kDensityId, 1}, "Density", percent(), 55.0f));
+  layout.add(std::make_unique<juce::AudioParameterFloat>(
+      juce::ParameterID{kEnergyId, 1}, "Energy", percent(), 55.0f));
+  layout.add(std::make_unique<juce::AudioParameterFloat>(
+      juce::ParameterID{kComplexityId, 1}, "Complexity", percent(), 45.0f));
+  layout.add(std::make_unique<juce::AudioParameterFloat>(
+      juce::ParameterID{kStabilityId, 1}, "Stability", percent(), 60.0f));
+  layout.add(std::make_unique<juce::AudioParameterFloat>(
+      juce::ParameterID{kEvolutionId, 1}, "Evolution", percent(), 40.0f));
+  layout.add(std::make_unique<juce::AudioParameterFloat>(
+      juce::ParameterID{kSwingId, 1}, "Swing", percent(), 12.0f));
+  layout.add(std::make_unique<juce::AudioParameterFloat>(
+      juce::ParameterID{kHarmonicDriftId, 1}, "Harmonic Drift", percent(), 30.0f));
+
+  layout.add(std::make_unique<juce::AudioParameterChoice>(
+      juce::ParameterID{kRootId, 1}, "Root Note",
+      juce::StringArray{"A", "A#", "B", "C", "C#", "D", "D#", "E", "F", "F#", "G",
+                        "G#"},
+      0));
+
+  juce::StringArray scales;
+  for (int i = 0; i < 10; ++i) {
+    scales.add(acna::scaleName(static_cast<acna::ScaleId>(i)));
+  }
+  layout.add(std::make_unique<juce::AudioParameterChoice>(
+      juce::ParameterID{kScaleId, 1}, "Scale", scales, 7));  // pentatonic minor
+
   return layout;
 }
 
@@ -96,6 +149,16 @@ void AcnaPlaitboxAudioProcessor::prepareToPlay(double sampleRate, int samplesPer
   currentBlockSize_ = juce::jmax(64, samplesPerBlock);
 
   voiceManager_.prepare(currentSampleRate_);
+  generator_.prepare(currentSampleRate_);
+
+  // A generative instrument should start speaking when opened standalone. In a
+  // DAW the host transport decides, and the UI transport can audition anyway.
+  // (The standalone wrapper reports Undefined/Standalone depending on build.)
+  const bool freeRunning = wrapperType == wrapperType_Standalone ||
+                           wrapperType == wrapperType_Undefined;
+  if (freeRunning) {
+    standaloneTransport_.store(true, std::memory_order_relaxed);
+  }
 
   // Allow for hosts that hand us bigger blocks than announced. Bigger blocks
   // are rendered in chunks (see processBlock), so this is a ceiling, not a
@@ -188,6 +251,10 @@ void AcnaPlaitboxAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
   for (const auto metadata : midiMessages) {
     handleMidiMessage(metadata.getMessage());
   }
+
+  // The generator runs first: it pushes timestamped note events into the voice
+  // queues, which the voices then execute sample-accurately in this block.
+  advanceGenerator(buffer);
 
   const int capacity = static_cast<int>(interleaved_.size() / 2);
   if (capacity <= 0) {
@@ -282,6 +349,99 @@ int AcnaPlaitboxAudioProcessor::midiMode() const {
   return 1;
 }
 
+acna::MusicalIntent AcnaPlaitboxAudioProcessor::buildIntentFromParameters() const {
+  auto raw = [this](const char* id, float fallback) {
+    if (auto* value = parameters_.getRawParameterValue(id)) {
+      return value->load(std::memory_order_relaxed);
+    }
+    return fallback;
+  };
+
+  acna::MusicalIntent intent;
+  intent.rootNote = 45 + static_cast<int>(raw(kRootId, 0.0f));
+  intent.scale = static_cast<acna::ScaleId>(
+      juce::jlimit(0, 9, static_cast<int>(raw(kScaleId, 7.0f))));
+  intent.density = raw(kDensityId, 55.0f) / 100.0f;
+  intent.energy = raw(kEnergyId, 55.0f) / 100.0f;
+  intent.complexity = raw(kComplexityId, 45.0f) / 100.0f;
+  intent.stability = raw(kStabilityId, 60.0f) / 100.0f;
+  intent.evolution = raw(kEvolutionId, 40.0f) / 100.0f;
+  intent.swing = raw(kSwingId, 12.0f) / 100.0f;
+  intent.harmonicDrift = raw(kHarmonicDriftId, 30.0f) / 100.0f;
+  intent.stepsPerBeat = 4;
+  intent.patternBars = 2;
+  return intent;
+}
+
+acna::MusicalIntent AcnaPlaitboxAudioProcessor::musicalIntent() const {
+  return buildIntentFromParameters();
+}
+
+void AcnaPlaitboxAudioProcessor::setTransportPlaying(bool playing) {
+  standaloneTransport_.store(playing, std::memory_order_relaxed);
+}
+
+void AcnaPlaitboxAudioProcessor::toggleTransport() {
+  standaloneTransport_.store(!standaloneTransport_.load(std::memory_order_relaxed),
+                             std::memory_order_relaxed);
+}
+
+void AcnaPlaitboxAudioProcessor::advanceGenerator(
+    const juce::AudioBuffer<float>& buffer) {
+  double bpm = 120.0;
+  if (auto* value = parameters_.getRawParameterValue(kTempoId)) {
+    bpm = value->load(std::memory_order_relaxed);
+  }
+
+  bool hostPlaying = false;
+  bool hasHostPosition = false;
+  if (auto* playHead = getPlayHead()) {
+    if (auto position = playHead->getPosition()) {
+      hasHostPosition = true;
+      if (auto hostBpm = position->getBpm()) {
+        bpm = *hostBpm;
+      }
+      hostPlaying = position->getIsPlaying();
+    }
+  }
+
+  const bool freeRunning = wrapperType == wrapperType_Standalone ||
+                           wrapperType == wrapperType_Undefined;
+
+  const bool generate = [this] {
+    if (auto* value = parameters_.getRawParameterValue(kGenerateId)) {
+      return value->load(std::memory_order_relaxed) > 0.5f;
+    }
+    return true;
+  }();
+
+  // In a DAW the host transport always drives the generator; standalone (or
+  // any context without a host transport) uses the UI transport, which starts
+  // enabled so the instrument speaks as soon as it opens.
+  const bool running = freeRunning
+                           ? standaloneTransport_.load(std::memory_order_relaxed)
+                           : (hostPlaying ||
+                              standaloneTransport_.load(std::memory_order_relaxed));
+  juce::ignoreUnused(hasHostPosition);
+
+  generator_.setTempo(bpm);
+  generator_.setRunning(running);
+  generator_.setGenerating(generate);
+
+  const acna::MusicalIntent intent = buildIntentFromParameters();
+  if (!intentValid_ ||
+      std::memcmp(&intent, &lastSentIntent_, sizeof(intent)) != 0) {
+    if (generator_.setIntent(intent)) {
+      lastSentIntent_ = intent;
+      intentValid_ = true;
+    }
+  }
+
+  generator_.render(voiceManager_, buffer.getNumSamples());
+  lastTempo_ = bpm;
+}
+
+
 void AcnaPlaitboxAudioProcessor::panic() {
   for (int i = 0; i < acna::kMaxVoices; ++i) {
     voiceManager_.voice(i).allNotesOff();
@@ -297,6 +457,7 @@ void AcnaPlaitboxAudioProcessor::getStateInformation(juce::MemoryBlock& destData
   juce::ValueTree root(kRootTreeType);
   root.setProperty("stateVersion", kStateVersion, nullptr);
   root.setProperty("midiMode", midiMode(), nullptr);
+  root.setProperty("seed", static_cast<int>(generator_.seed()), nullptr);
 
   juce::ValueTree voicesTree(kVoicesTreeType);
   {
@@ -343,6 +504,10 @@ void AcnaPlaitboxAudioProcessor::setStateInformation(const void* data, int sizeI
 
   if (auto params = root.getChildWithName(parameters_.state.getType()); params.isValid()) {
     parameters_.replaceState(params);
+  }
+
+  if (root.hasProperty("seed")) {
+    generator_.setSeed(static_cast<uint32_t>(static_cast<int>(root.getProperty("seed"))));
   }
 
   auto voicesTree = root.getChildWithName(kVoicesTreeType);

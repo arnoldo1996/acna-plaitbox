@@ -11,6 +11,7 @@ namespace acna {
 // can be published as a coherent snapshot.
 struct DspParameters {
   int model = 0;
+  int role = 0;  // acna::VoiceRole, published for the generator
   GateMode gateMode = GateMode::Enveloped;
   bool enabled = true;
 
@@ -49,6 +50,7 @@ class ParameterPublisher {
     std::atomic_thread_fence(std::memory_order_release);
 
     model_.store(p.model, std::memory_order_relaxed);
+    role_.store(p.role, std::memory_order_relaxed);
     gateMode_.store(static_cast<int32_t>(p.gateMode), std::memory_order_relaxed);
     enabled_.store(p.enabled ? 1 : 0, std::memory_order_relaxed);
     harmonics_.store(p.harmonics, std::memory_order_relaxed);
@@ -77,6 +79,7 @@ class ParameterPublisher {
 
       DspParameters p;
       p.model = model_.load(std::memory_order_relaxed);
+      p.role = role_.load(std::memory_order_relaxed);
       p.gateMode =
           static_cast<GateMode>(gateMode_.load(std::memory_order_relaxed));
       p.enabled = enabled_.load(std::memory_order_relaxed) != 0;
@@ -104,6 +107,7 @@ class ParameterPublisher {
  private:
   std::atomic<uint32_t> sequence_{0};
   std::atomic<int32_t> model_{0};
+  std::atomic<int32_t> role_{0};
   std::atomic<int32_t> gateMode_{0};
   std::atomic<int32_t> enabled_{1};
   std::atomic<float> harmonics_{0.5f};

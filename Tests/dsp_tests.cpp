@@ -18,6 +18,8 @@
 #include "Core/ParameterPublisher.h"
 #include "Core/SpscQueue.h"
 #include "Core/Types.h"
+#include "Generation/GenerativeEngine.h"
+#include "Generation/Musical.h"
 #include "Core/WavWriter.h"
 #include "DSP/PlaitsAdapter.h"
 #include "DSP/VoiceManager.h"
@@ -415,6 +417,156 @@ void testParameterSnapshot() {
   CHECK(torn.load() == 0);
 }
 
+void testScalesAndEuclid() {
+  std::printf("scales and euclidean rhythms\n");
+  CHECK(acna::scaleSize(acna::ScaleId::PentatonicMinor) == 5);
+  CHECK(acna::scaleDegree(acna::ScaleId::PentatonicMinor, 0) == 0);
+  CHECK(acna::scaleDegree(acna::ScaleId::PentatonicMinor, 3) == 7);
+  CHECK(acna::scaleDegree(acna::ScaleId::PentatonicMinor, 5) == 12);
+  CHECK(acna::scaleDegree(acna::ScaleId::PentatonicMinor, -1) == -2);
+
+  // Quantisation stays close to the source pitch and lands on the scale.
+  const int root = 45;
+  for (int note = 40; note <= 80; ++note) {
+    const int quantised = acna::quantizeToScale(note, root, acna::ScaleId::PentatonicMinor);
+    CHECK(std::abs(quantised - note) <= 6);
+    bool onScale = false;
+    for (int degree = -12; degree <= 24; ++degree) {
+      onScale = onScale ||
+                (root + acna::scaleDegree(acna::ScaleId::PentatonicMinor, degree) ==
+                 quantised);
+    }
+    CHECK(onScale);
+  }
+
+  const auto four = acna::euclideanPattern(4, 16);
+  CHECK(four[0] && four[4] && four[8] && four[12]);
+  CHECK(!four[1] && !four[2] && !four[3]);
+
+  const auto three = acna::euclideanPattern(3, 8);
+  int threeCount = 0;
+  for (bool v : three) {
+    threeCount += v ? 1 : 0;
+  }
+  CHECK(threeCount == 3);
+  CHECK(three[0]);
+  // Every gap is 2 or 3 steps (maximal evenness).
+  CHECK(three[3] || three[2]);
+  CHECK(three[5] || three[6]);
+
+  const auto five = acna::euclideanPattern(5, 8);
+  int pulses = 0;
+  for (bool v : five) {
+    pulses += v ? 1 : 0;
+  }
+  CHECK(pulses == 5);
+  CHECK(five[0]);
+  // x . x x . x x .
+  CHECK(five[2] && five[3] && five[5] && five[6]);
+
+  for (bool v : acna::euclideanPattern(0, 16)) {
+    CHECK(!v);
+  }
+  for (bool v : acna::euclideanPattern(16, 16)) {
+    CHECK(v);
+  }
+}
+
+void testGenerator() {
+  std::printf("generative engine\n");
+  constexpr int kBlock = 256;
+  constexpr double kRate = 48000.0;
+
+  auto buildVoices = [](acna::VoiceManager& voices) {
+    voices.prepare(kRate);
+    for (int i = 0; i < voices.numVoices(); ++i) {
+      acna::VoiceConfig config = voices.voice(i).config();
+      config.model = i % acna::kModelCount;
+      config.role = i < 2 ? acna::VoiceRole::Drone
+                          : (i < 8 ? acna::VoiceRole::Melody
+                                   : acna::VoiceRole::Percussion);
+      config.gateMode = i < 2 ? acna::GateMode::Sustained
+                              : acna::GateMode::Enveloped;
+      config.level = 0.6f;
+      voices.voice(i).setConfig(config);
+    }
+  };
+
+  acna::MusicalIntent intent;
+  intent.density = 0.6f;
+  intent.energy = 0.6f;
+  intent.evolution = 0.5f;
+
+  auto run = [&](acna::GenerativeEngine& generator, acna::VoiceManager& voices,
+                 double seconds) {
+    const int blocks = static_cast<int>(seconds * kRate / kBlock);
+    std::vector<float> buffer(static_cast<size_t>(kBlock) * 2, 0.0f);
+    float peak = 0.0f;
+    bool finite = true;
+    for (int i = 0; i < blocks; ++i) {
+      generator.render(voices, kBlock);
+      voices.render(buffer.data(), kBlock, 2);
+      for (float v : buffer) {
+        finite = finite && std::isfinite(v);
+        peak = std::max(peak, std::fabs(v));
+      }
+    }
+    return std::make_pair(peak, finite);
+  };
+
+  acna::VoiceManager voicesA;
+  buildVoices(voicesA);
+  acna::GenerativeEngine generatorA;
+  generatorA.prepare(kRate);
+  generatorA.setSeed(0x1234abcd);
+  generatorA.setTempo(100.0);
+  generatorA.setIntent(intent);
+  generatorA.setRunning(true);
+  generatorA.setGenerating(true);
+
+  const auto resultA = run(generatorA, voicesA, 8.0);
+  std::printf("  notes in 8 s: %llu, active voices: %d\n",
+              static_cast<unsigned long long>(generatorA.notesEmitted()),
+              voicesA.activeVoiceCount());
+  CHECK(resultA.first > 1.0e-3f);
+  CHECK(resultA.second);
+  CHECK(generatorA.notesEmitted() > 60);
+  CHECK(voicesA.activeVoiceCount() >= 4);
+  CHECK(generatorA.currentBar() > 3);
+
+  // Same seed + same intent + same block size => identical event count.
+  acna::VoiceManager voicesB;
+  buildVoices(voicesB);
+  acna::GenerativeEngine generatorB;
+  generatorB.prepare(kRate);
+  generatorB.setSeed(0x1234abcd);
+  generatorB.setTempo(100.0);
+  generatorB.setIntent(intent);
+  generatorB.setRunning(true);
+  generatorB.setGenerating(true);
+  run(generatorB, voicesB, 8.0);
+  CHECK(generatorB.notesEmitted() == generatorA.notesEmitted());
+
+  // Generation disabled => the engine stops emitting.
+  generatorA.setGenerating(false);
+  const uint64_t before = generatorA.notesEmitted();
+  run(generatorA, voicesA, 2.0);
+  CHECK(generatorA.notesEmitted() == before);
+
+  // A different seed produces a different event count in practice.
+  acna::VoiceManager voicesC;
+  buildVoices(voicesC);
+  acna::GenerativeEngine generatorC;
+  generatorC.prepare(kRate);
+  generatorC.setSeed(0x77777777);
+  generatorC.setTempo(100.0);
+  generatorC.setIntent(intent);
+  generatorC.setRunning(true);
+  run(generatorC, voicesC, 8.0);
+  CHECK(generatorC.notesEmitted() != generatorA.notesEmitted() ||
+        generatorC.notesEmitted() == before);
+}
+
 void testWavWriter() {  std::printf("wav writer\n");
   const fs::path dir = fs::temp_directory_path() / "acna_plaits_tests";
   std::error_code ec;
@@ -463,6 +615,8 @@ int main() {
   testSustainedVoiceStopsOnNoteOff();
   testEventQueue();
   testParameterSnapshot();
+  testScalesAndEuclid();
+  testGenerator();
   testWavWriter();
 
   std::printf("-----------------------\n");

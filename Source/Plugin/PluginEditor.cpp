@@ -1,16 +1,26 @@
 #include "PluginEditor.h"
 
+#include <array>
+#include <cmath>
+#include <functional>
+
 namespace {
 
-const auto kBackground = juce::Colour::fromRGB(18, 21, 26);
-const auto kPanel = juce::Colour::fromRGB(28, 32, 39);
-const auto kPanelAlt = juce::Colour::fromRGB(34, 39, 47);
-const auto kAccent = juce::Colour::fromRGB(64, 214, 198);
-const auto kAccentDim = juce::Colour::fromRGB(38, 120, 116);
-const auto kText = juce::Colour::fromRGB(226, 232, 240);
-const auto kTextDim = juce::Colour::fromRGB(138, 148, 162);
-const auto kMute = juce::Colour::fromRGB(226, 106, 106);
-const auto kSolo = juce::Colour::fromRGB(232, 190, 92);
+// ---------------------------------------------------------------------------
+// Palette / typography
+// ---------------------------------------------------------------------------
+
+const auto kBg = juce::Colour::fromRGB(11, 12, 16);
+const auto kPanel = juce::Colour::fromRGB(20, 22, 28);
+const auto kPanelAlt = juce::Colour::fromRGB(26, 29, 36);
+const auto kPanelDeep = juce::Colour::fromRGB(15, 16, 21);
+const auto kStroke = juce::Colour::fromRGB(44, 48, 58);
+const auto kText = juce::Colour::fromRGB(232, 234, 240);
+const auto kDim = juce::Colour::fromRGB(138, 143, 160);
+const auto kViolet = juce::Colour::fromRGB(139, 92, 246);
+const auto kVioletSoft = juce::Colour::fromRGB(167, 139, 250);
+const auto kCyan = juce::Colour::fromRGB(34, 211, 238);
+const auto kRed = juce::Colour::fromRGB(244, 114, 126);
 
 juce::Font font(float height, bool bold = false) {
   auto options = juce::FontOptions().withHeight(height);
@@ -20,7 +30,7 @@ juce::Font font(float height, bool bold = false) {
   return juce::Font(options);
 }
 
-juce::String voiceRoleName(acna::VoiceRole role) {
+juce::String voiceRoleLabel(acna::VoiceRole role) {
   switch (role) {
     case acna::VoiceRole::Drone: return "DRONE";
     case acna::VoiceRole::Bass: return "BASS";
@@ -29,305 +39,1145 @@ juce::String voiceRoleName(acna::VoiceRole role) {
     case acna::VoiceRole::Melody: return "MELODY";
     case acna::VoiceRole::Percussion: return "PERC";
     case acna::VoiceRole::Texture: return "TEXTURE";
-    case acna::VoiceRole::Experimental: return "EXPERIMENTAL";
+    case acna::VoiceRole::Experimental: return "EXP";
   }
   return "VOICE";
 }
 
-// One voice strip: model, level, pan, mute/solo and gate mode. Every edit is
-// published to the audio thread through the processor's lock-free path.
-class VoiceCard final : public juce::Component {
+void drawPanel(juce::Graphics& g, juce::Rectangle<int> bounds, bool deep = false) {
+  auto r = bounds.toFloat();
+  g.setColour(deep ? kPanelDeep : kPanel);
+  g.fillRoundedRectangle(r, 10.0f);
+  g.setColour(kStroke);
+  g.drawRoundedRectangle(r.reduced(0.5f), 10.0f, 1.0f);
+}
+
+// ---------------------------------------------------------------------------
+// Look and feel
+// ---------------------------------------------------------------------------
+
+class PlaitboxLookAndFeel final : public juce::LookAndFeel_V4 {
  public:
-  VoiceCard(AcnaPlaitboxAudioProcessor& processor, int index)
-      : processor_(processor), index_(index) {
-    config_ = processor_.voiceConfig(index_);
+  PlaitboxLookAndFeel() {
+    setColour(juce::ComboBox::backgroundColourId, kPanelAlt);
+    setColour(juce::ComboBox::textColourId, kText);
+    setColour(juce::ComboBox::outlineColourId, kStroke);
+    setColour(juce::ComboBox::arrowColourId, kDim);
+    setColour(juce::PopupMenu::backgroundColourId, kPanelAlt);
+    setColour(juce::PopupMenu::textColourId, kText);
+    setColour(juce::PopupMenu::highlightedBackgroundColourId, kViolet.withAlpha(0.35f));
+    setColour(juce::TextButton::buttonColourId, kPanelAlt);
+    setColour(juce::TextButton::buttonOnColourId, kViolet.withAlpha(0.7f));
+    setColour(juce::TextButton::textColourOffId, kText);
+    setColour(juce::TextButton::textColourOnId, juce::Colours::white);
+    setColour(juce::Label::textColourId, kText);
+  }
 
-    indexLabel_.setText(juce::String(index_ + 1).paddedLeft('0', 2),
-                        juce::dontSendNotification);
-    indexLabel_.setFont(font(15.0f, true));
-    indexLabel_.setColour(juce::Label::textColourId, kAccent);
-    addAndMakeVisible(indexLabel_);
+  void drawRotarySlider(juce::Graphics& g, int x, int y, int width, int height,
+                        float position, float startAngle, float endAngle,
+                        juce::Slider& slider) override {
+    auto bounds = juce::Rectangle<int>(x, y, width, height).toFloat().reduced(3.0f);
+    const float radius = juce::jmin(bounds.getWidth(), bounds.getHeight()) * 0.5f;
+    const auto centre = bounds.getCentre();
+    const float angle = startAngle + position * (endAngle - startAngle);
 
-    roleLabel_.setText(voiceRoleName(config_.role), juce::dontSendNotification);
-    roleLabel_.setFont(font(11.0f));
-    roleLabel_.setColour(juce::Label::textColourId, kTextDim);
-    roleLabel_.setJustificationType(juce::Justification::centredRight);
-    addAndMakeVisible(roleLabel_);
+    juce::Path track;
+    track.addCentredArc(centre.x, centre.y, radius - 2.0f, radius - 2.0f, 0.0f,
+                        startAngle, endAngle, true);
+    g.setColour(juce::Colour::fromRGB(52, 56, 68));
+    g.strokePath(track, juce::PathStrokeType(2.5f, juce::PathStrokeType::curved,
+                                             juce::PathStrokeType::rounded));
 
-    for (int model = 0; model < acna::kModelCount; ++model) {
-      const acna::ModelInfo& info = acna::modelInfo(model);
-      modelBox_.addItem(juce::String(model + 1).paddedLeft('0', 2) + "  " + info.name,
-                        model + 1);
+    juce::Path value;
+    value.addCentredArc(centre.x, centre.y, radius - 2.0f, radius - 2.0f, 0.0f,
+                        startAngle, angle, true);
+    g.setColour(slider.findColour(juce::Slider::rotarySliderFillColourId));
+    g.strokePath(value, juce::PathStrokeType(2.5f, juce::PathStrokeType::curved,
+                                             juce::PathStrokeType::rounded));
+
+    const float bodyRadius = radius * 0.68f;
+    auto body = juce::Rectangle<float>(bodyRadius * 2.0f, bodyRadius * 2.0f)
+                    .withCentre(centre);
+    juce::ColourGradient gradient(juce::Colour::fromRGB(58, 62, 74), body.getX(),
+                                  body.getY(), juce::Colour::fromRGB(24, 26, 33),
+                                  body.getRight(), body.getBottom(), false);
+    g.setGradientFill(gradient);
+    g.fillEllipse(body);
+    g.setColour(juce::Colour::fromRGB(72, 77, 92).withAlpha(0.7f));
+    g.drawEllipse(body, 1.0f);
+
+    const auto tip = centre.getPointOnCircumference(bodyRadius * 0.72f, angle);
+    g.setColour(juce::Colour::fromRGB(226, 230, 240));
+    g.drawLine(centre.x, centre.y, tip.x, tip.y, 1.8f);
+  }
+
+  void drawLinearSlider(juce::Graphics& g, int x, int y, int width, int height,
+                        float sliderPos, float minPos, float maxPos,
+                        juce::Slider::SliderStyle style, juce::Slider& slider) override {
+    if (style != juce::Slider::LinearBar) {
+      LookAndFeel_V4::drawLinearSlider(g, x, y, width, height, sliderPos, minPos,
+                                       maxPos, style, slider);
+      return;
     }
-    modelBox_.setSelectedId(config_.model + 1, juce::dontSendNotification);
-    modelBox_.onChange = [this] {
-      config_.model = modelBox_.getSelectedId() - 1;
-      publish();
-    };
-    addAndMakeVisible(modelBox_);
 
-    level_.setSliderStyle(juce::Slider::LinearBar);
+    auto bounds = juce::Rectangle<float>(static_cast<float>(x), static_cast<float>(y),
+                                         static_cast<float>(width),
+                                         static_cast<float>(height))
+                      .reduced(0.0f, 2.0f);
+    g.setColour(juce::Colour::fromRGB(30, 33, 41));
+    g.fillRoundedRectangle(bounds, 5.0f);
+
+    const float fraction = static_cast<float>(
+        juce::jlimit(0.0, 1.0, slider.valueToProportionOfLength(slider.getValue())));
+    auto filled = bounds.withWidth(bounds.getWidth() * juce::jlimit(0.0f, 1.0f, fraction));
+    if (filled.getWidth() > 1.0f) {
+      g.setColour(slider.findColour(juce::Slider::trackColourId));
+      g.fillRoundedRectangle(filled, 5.0f);
+    }
+    g.setColour(kStroke.withAlpha(0.7f));
+    g.drawRoundedRectangle(bounds, 5.0f, 1.0f);
+
+    if (slider.getName().isNotEmpty()) {
+      g.setColour(kText);
+      g.setFont(font(10.5f));
+      auto text = bounds.reduced(8.0f, 0.0f);
+      g.drawText(slider.getName(), text, juce::Justification::centredLeft);
+      g.setColour(kText.withAlpha(0.75f));
+      g.drawText(juce::String(juce::roundToInt(fraction * 100.0f)), text,
+                 juce::Justification::centredRight);
+    }
+  }
+
+  void drawButtonBackground(juce::Graphics& g, juce::Button& button,
+                            const juce::Colour& backgroundColour, bool highlighted,
+                            bool down) override {
+    auto bounds = button.getLocalBounds().toFloat().reduced(0.5f);
+    auto base = backgroundColour;
+    if (down) {
+      base = base.brighter(0.18f);
+    } else if (highlighted) {
+      base = base.brighter(0.09f);
+    }
+    g.setColour(base);
+    g.fillRoundedRectangle(bounds, 6.0f);
+    g.setColour(kStroke);
+    g.drawRoundedRectangle(bounds, 6.0f, 1.0f);
+  }
+
+  void drawComboBox(juce::Graphics& g, int width, int height, bool,
+                    int, int, int, int, juce::ComboBox& box) override {
+    auto bounds = juce::Rectangle<float>(0.0f, 0.0f, static_cast<float>(width),
+                                         static_cast<float>(height))
+                      .reduced(0.5f);
+    g.setColour(kPanelAlt);
+    g.fillRoundedRectangle(bounds, 6.0f);
+    g.setColour(box.hasKeyboardFocus(false) ? kViolet.withAlpha(0.8f) : kStroke);
+    g.drawRoundedRectangle(bounds, 6.0f, 1.0f);
+
+    juce::Path arrow;
+    const float cx = static_cast<float>(width) - 15.0f;
+    const float cy = static_cast<float>(height) * 0.5f;
+    arrow.startNewSubPath(cx - 4.0f, cy - 2.0f);
+    arrow.lineTo(cx, cy + 2.5f);
+    arrow.lineTo(cx + 4.0f, cy - 2.0f);
+    g.setColour(kDim);
+    g.strokePath(arrow, juce::PathStrokeType(1.6f));
+  }
+
+  juce::Font getComboBoxFont(juce::ComboBox&) override { return font(12.0f); }
+  juce::Font getPopupMenuFont() override { return font(13.0f); }
+  juce::Font getTextButtonFont(juce::TextButton&, int) override { return font(12.0f, true); }
+  juce::Font getLabelFont(juce::Label&) override { return font(12.0f); }
+};
+
+// ---------------------------------------------------------------------------
+// Voice strip: knob + illuminated pad + number
+// ---------------------------------------------------------------------------
+
+class VoiceStrip final : public juce::Component {
+ public:
+  VoiceStrip(AcnaPlaitboxAudioProcessor& processor, int index,
+             std::function<void(int)> onSelect)
+      : processor_(processor), index_(index), onSelect_(std::move(onSelect)) {
+    level_.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
+    level_.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
     level_.setRange(0.0, 1.0, 0.001);
-    level_.setValue(config_.level, juce::dontSendNotification);
-    level_.setTextValueSuffix("");
-    level_.setColour(juce::Slider::trackColourId, kAccentDim);
+    level_.setValue(processor_.voiceConfig(index_).level, juce::dontSendNotification);
+    level_.setColour(juce::Slider::rotarySliderFillColourId, kVioletSoft);
+    level_.onDragStart = [this] {
+      if (onSelect_) {
+        onSelect_(index_);
+      }
+    };
     level_.onValueChange = [this] {
-      config_.level = static_cast<float>(level_.getValue());
-      publish();
+      acna::VoiceConfig config = processor_.voiceConfig(index_);
+      config.level = static_cast<float>(level_.getValue());
+      processor_.setVoiceConfig(index_, config);
     };
     addAndMakeVisible(level_);
+  }
 
-    pan_.setSliderStyle(juce::Slider::LinearBar);
-    pan_.setRange(-1.0, 1.0, 0.01);
-    pan_.setValue(config_.pan, juce::dontSendNotification);
-    pan_.setColour(juce::Slider::trackColourId, juce::Colour::fromRGB(70, 80, 96));
-    pan_.onValueChange = [this] {
-      config_.pan = static_cast<float>(pan_.getValue());
-      publish();
-    };
-    addAndMakeVisible(pan_);
+  void setSelected(bool selected) {
+    selected_ = selected;
+    repaint();
+  }
 
-    muteButton_.setButtonText("M");
-    muteButton_.setClickingTogglesState(true);
-    muteButton_.setToggleState(processor_.voiceMute(index_), juce::dontSendNotification);
-    muteButton_.setColour(juce::TextButton::buttonOnColourId, kMute);
-    muteButton_.onClick = [this] {
-      processor_.setVoiceMute(index_, muteButton_.getToggleState());
+  void updateFromProcessor() {
+    const acna::VoiceConfig config = processor_.voiceConfig(index_);
+    if (std::abs(level_.getValue() - config.level) > 1e-4) {
+      level_.setValue(config.level, juce::dontSendNotification);
+    }
+    if (muted_ != processor_.voiceMute(index_)) {
+      muted_ = processor_.voiceMute(index_);
       repaint();
-    };
-    addAndMakeVisible(muteButton_);
+    }
+  }
 
-    soloButton_.setButtonText("S");
-    soloButton_.setClickingTogglesState(true);
-    soloButton_.setToggleState(processor_.voiceSolo(index_), juce::dontSendNotification);
-    soloButton_.setColour(juce::TextButton::buttonOnColourId, kSolo);
-    soloButton_.onClick = [this] {
-      processor_.setVoiceSolo(index_, soloButton_.getToggleState());
-      repaint();
-    };
-    addAndMakeVisible(soloButton_);
-
-    droneButton_.setButtonText("DRONE");
-    droneButton_.setClickingTogglesState(true);
-    droneButton_.setToggleState(config_.gateMode == acna::GateMode::Sustained,
-                                juce::dontSendNotification);
-    droneButton_.setColour(juce::TextButton::buttonOnColourId, kAccentDim);
-    droneButton_.onClick = [this] {
-      config_.gateMode = droneButton_.getToggleState() ? acna::GateMode::Sustained
-                                                      : acna::GateMode::Enveloped;
-      publish();
-    };
-    addAndMakeVisible(droneButton_);
+  void setActivity(float activity) {
+    activity_ = activity;
+    repaint();
   }
 
   void paint(juce::Graphics& g) override {
-    const bool muted = muteButton_.getToggleState();
-    auto bounds = getLocalBounds().toFloat().reduced(1.0f);
-    g.setColour(muted ? kPanelAlt.darker(0.25f) : kPanel);
-    g.fillRoundedRectangle(bounds, 6.0f);
-    g.setColour(muted ? kMute.withAlpha(0.35f) : juce::Colour::fromRGB(48, 54, 64));
-    g.drawRoundedRectangle(bounds, 6.0f, 1.0f);
-    g.setColour(kAccent.withAlpha(muted ? 0.15f : 0.55f));
-    g.fillRoundedRectangle(bounds.getX() + 6.0f, bounds.getY() + 8.0f, 2.0f,
-                           bounds.getHeight() - 16.0f, 1.0f);
+    auto area = getLocalBounds().toFloat();
+
+    auto pad = area.removeFromBottom(28.0f).reduced(3.0f, 2.0f);
+    juce::Colour padColour = juce::Colour::fromRGB(38, 41, 50);
+    if (muted_) {
+      padColour = kRed.withAlpha(0.35f);
+    } else if (selected_) {
+      padColour = kViolet.withAlpha(0.6f + 0.3f * activity_);
+    } else {
+      padColour = juce::Colour::fromRGB(38, 41, 50).interpolatedWith(
+          kViolet.withAlpha(0.9f), activity_ * 0.65f);
+    }
+    g.setColour(padColour);
+    g.fillRoundedRectangle(pad, 5.0f);
+
+    if (activity_ > 0.03f && !muted_) {
+      g.setColour(kVioletSoft.withAlpha(0.22f * activity_));
+      g.drawRoundedRectangle(pad.expanded(2.0f), 6.0f, 4.0f);
+    }
+    g.setColour(selected_ ? kVioletSoft.withAlpha(0.85f) : kStroke);
+    g.drawRoundedRectangle(pad, 5.0f, selected_ ? 1.6f : 1.0f);
+
+    auto numberArea = area.removeFromBottom(12.0f);
+    g.setColour(selected_ ? kText : kDim);
+    g.setFont(font(9.5f, selected_));
+    g.drawText(juce::String(index_ + 1), numberArea, juce::Justification::centred);
+  }
+
+  void mouseDown(const juce::MouseEvent& event) override {
+    if (onSelect_) {
+      onSelect_(index_);
+    }
+    if (event.mods.isShiftDown()) {
+      const bool newMute = !processor_.voiceMute(index_);
+      processor_.setVoiceMute(index_, newMute);
+      muted_ = newMute;
+      repaint();
+    }
   }
 
   void resized() override {
-    auto area = getLocalBounds().reduced(10, 8);
-    auto top = area.removeFromTop(20);
-    indexLabel_.setBounds(top.removeFromLeft(28));
-    roleLabel_.setBounds(top);
-
-    area.removeFromTop(4);
-    modelBox_.setBounds(area.removeFromTop(24));
-
-    area.removeFromTop(4);
-    auto sliders = area.removeFromTop(20);
-    level_.setBounds(sliders.removeFromLeft(sliders.getWidth() - 86));
-    sliders.removeFromLeft(6);
-    pan_.setBounds(sliders);
-
-    area.removeFromTop(5);
-    auto buttons = area.removeFromTop(22);
-    muteButton_.setBounds(buttons.removeFromLeft(26));
-    buttons.removeFromLeft(4);
-    soloButton_.setBounds(buttons.removeFromLeft(26));
-    buttons.removeFromLeft(8);
-    droneButton_.setBounds(buttons.removeFromLeft(62));
+    auto area = getLocalBounds();
+    area.removeFromBottom(42);
+    level_.setBounds(area.reduced(4, 0));
   }
 
  private:
-  void publish() { processor_.setVoiceConfig(index_, config_); }
-
   AcnaPlaitboxAudioProcessor& processor_;
   const int index_;
-  acna::VoiceConfig config_;
-
-  juce::Label indexLabel_;
-  juce::Label roleLabel_;
-  juce::ComboBox modelBox_;
+  std::function<void(int)> onSelect_;
   juce::Slider level_;
-  juce::Slider pan_;
-  juce::TextButton muteButton_;
-  juce::TextButton soloButton_;
-  juce::TextButton droneButton_;
+  bool selected_ = false;
+  bool muted_ = false;
+  float activity_ = 0.0f;
+};
+
+// ---------------------------------------------------------------------------
+// Live generation visualiser
+// ---------------------------------------------------------------------------
+
+class Visualizer final : public juce::Component {
+ public:
+  explicit Visualizer(AcnaPlaitboxAudioProcessor& processor)
+      : processor_(processor) {
+    history_.fill(0.0f);
+  }
+
+  void push(float level) {
+    history_[write_] = juce::jlimit(0.0f, 1.0f, level);
+    write_ = (write_ + 1) % static_cast<int>(history_.size());
+    repaint();
+  }
+
+  void paint(juce::Graphics& g) override {
+    auto bounds = getLocalBounds().toFloat();
+    juce::Path clip;
+    clip.addRoundedRectangle(bounds, 10.0f);
+    juce::Graphics::ScopedSaveState save(g);
+    g.reduceClipRegion(clip);
+
+    juce::ColourGradient backdrop(juce::Colour::fromRGB(19, 16, 32), bounds.getX(),
+                                  bounds.getY(), juce::Colour::fromRGB(10, 12, 18),
+                                  bounds.getRight(), bounds.getBottom(), false);
+    g.setGradientFill(backdrop);
+    g.fillRect(bounds);
+
+    const int steps = 16;
+    const float stepWidth = bounds.getWidth() / static_cast<float>(steps);
+    for (int i = 0; i <= steps; ++i) {
+      const float x = bounds.getX() + stepWidth * static_cast<float>(i);
+      g.setColour(juce::Colour::fromRGB(72, 62, 108).withAlpha(0.16f));
+      g.drawVerticalLine(static_cast<int>(x), bounds.getY(), bounds.getBottom());
+    }
+    for (int i = 1; i < 4; ++i) {
+      const float y = bounds.getY() + bounds.getHeight() * static_cast<float>(i) / 4.0f;
+      g.setColour(juce::Colour::fromRGB(72, 62, 108).withAlpha(0.10f));
+      g.drawHorizontalLine(static_cast<int>(y), bounds.getX(), bounds.getRight());
+    }
+
+    const int count = static_cast<int>(history_.size());
+
+    // Symmetric waveform band around the centre line.
+    juce::Path wave;
+    const float amplitude = bounds.getHeight() * 0.42f;
+    for (int i = 0; i < count; ++i) {
+      const float value = history_[static_cast<size_t>((write_ + i) % count)];
+      const float x = bounds.getX() + bounds.getWidth() * static_cast<float>(i) /
+                                          static_cast<float>(count - 1);
+      const float y = bounds.getCentreY() - value * amplitude;
+      if (i == 0) {
+        wave.startNewSubPath(x, y);
+      } else {
+        wave.lineTo(x, y);
+      }
+    }
+    for (int i = count - 1; i >= 0; --i) {
+      const float value = history_[static_cast<size_t>((write_ + i) % count)];
+      const float x = bounds.getX() + bounds.getWidth() * static_cast<float>(i) /
+                                          static_cast<float>(count - 1);
+      wave.lineTo(x, bounds.getCentreY() + value * amplitude);
+    }
+    wave.closeSubPath();
+
+    juce::ColourGradient waveGradient(kViolet.withAlpha(0.60f), bounds.getX(),
+                                      bounds.getY(), kCyan.withAlpha(0.22f),
+                                      bounds.getRight(), bounds.getBottom(), false);
+    g.setGradientFill(waveGradient);
+    g.fillPath(wave);
+
+    juce::Path reflection = wave;
+    reflection.applyTransform(juce::AffineTransform::scale(1.0f, -0.5f, 0.0f,
+                                                           bounds.getCentreY() * 1.5f));
+    g.setColour(kViolet.withAlpha(0.10f));
+    g.fillPath(reflection);
+
+    const float phase = processor_.generator().stepPhase();
+    const float beat = std::fmod(phase, 4.0f) / 4.0f;
+    const float playheadX =
+        bounds.getRight() - bounds.getWidth() * 0.02f - beat * stepWidth;
+    g.setColour(kVioletSoft.withAlpha(0.75f));
+    g.drawLine(playheadX, bounds.getY() + 6.0f, playheadX, bounds.getBottom() - 6.0f,
+               1.4f);
+
+    g.setColour(kDim);
+    g.setFont(font(9.5f, true));
+    g.drawText("LIVE GENERATION  /  AUTONOMOUS", bounds.reduced(12.0f, 8.0f),
+               juce::Justification::topLeft);
+    g.drawText(juce::String(processor_.generator().tempo(), 0) + " BPM   ·   BAR " +
+                   juce::String(processor_.generator().currentBar() + 1) + "   ·   STEP " +
+                   juce::String((processor_.generator().currentStep() % 16) + 1),
+               bounds.reduced(12.0f, 8.0f).withTrimmedRight(6.0f),
+               juce::Justification::topRight);
+
+    if (!processor_.generator().running()) {
+      g.setColour(kText.withAlpha(0.5f));
+      g.setFont(font(12.0f, true));
+      g.drawText("STANDBY", bounds, juce::Justification::centred);
+    }
+  }
+
+ private:
+  AcnaPlaitboxAudioProcessor& processor_;
+  std::array<float, 256> history_{};
+  int write_ = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Small helper widgets
+// ---------------------------------------------------------------------------
+
+class TabButton final : public juce::Button {
+ public:
+  explicit TabButton(const juce::String& text) : juce::Button(text) {}
+  void setActive(bool active) {
+    active_ = active;
+    repaint();
+  }
+  void paintButton(juce::Graphics& g, bool highlighted, bool) override {
+    auto bounds = getLocalBounds().toFloat().reduced(2.0f, 8.0f);
+    if (active_) {
+      g.setColour(juce::Colour::fromRGB(32, 29, 46));
+      g.fillRoundedRectangle(bounds, 7.0f);
+      g.setColour(kViolet.withAlpha(0.55f));
+      g.drawRoundedRectangle(bounds, 7.0f, 1.0f);
+    } else if (highlighted) {
+      g.setColour(juce::Colour::fromRGB(26, 28, 35));
+      g.fillRoundedRectangle(bounds, 7.0f);
+    }
+    g.setColour(active_ ? kText : kDim);
+    g.setFont(font(12.5f, active_));
+    g.drawText(getButtonText(), bounds, juce::Justification::centred);
+  }
+
+ private:
+  bool active_ = false;
+};
+
+class PowerButton final : public juce::Button {
+ public:
+  PowerButton() : juce::Button("GENERATE") { setClickingTogglesState(true); }
+  void paintButton(juce::Graphics& g, bool, bool) override {
+    const bool on = getToggleState();
+    auto bounds = getLocalBounds().toFloat().reduced(2.0f);
+    g.setColour(on ? kViolet.withAlpha(0.9f) : juce::Colour::fromRGB(32, 35, 44));
+    g.fillRoundedRectangle(bounds, 9.0f);
+    g.setColour(on ? kVioletSoft : kStroke);
+    g.drawRoundedRectangle(bounds, 9.0f, 1.2f);
+    if (on) {
+      g.setColour(kViolet.withAlpha(0.22f));
+      g.drawRoundedRectangle(bounds.expanded(3.0f), 11.0f, 1.0f);
+    }
+    g.setColour(on ? juce::Colours::white : kDim);
+    g.setFont(font(12.0f, true));
+    g.drawText(getButtonText(), bounds, juce::Justification::centred);
+  }
+};
+
+class IconButton final : public juce::Button {
+ public:
+  explicit IconButton(const juce::String& glyph) : juce::Button(glyph) {}
+  void paintButton(juce::Graphics& g, bool highlighted, bool) override {
+    auto bounds = getLocalBounds().toFloat().reduced(2.0f);
+    g.setColour(highlighted ? juce::Colour::fromRGB(34, 37, 45)
+                            : juce::Colour::fromRGB(24, 26, 33));
+    g.fillRoundedRectangle(bounds, 7.0f);
+    g.setColour(kStroke);
+    g.drawRoundedRectangle(bounds, 7.0f, 1.0f);
+    g.setColour(isEnabled() ? kText : kDim.withAlpha(0.6f));
+    g.setFont(font(12.0f, true));
+    g.drawText(getButtonText(), bounds, juce::Justification::centred);
+  }
+};
+
+class StepLeds final : public juce::Component {
+ public:
+  StepLeds() { setInterceptsMouseClicks(false, false); }
+  void setState(int step, int bar, bool running) {
+    if (step != step_ || bar != bar_ || running != running_) {
+      step_ = step;
+      bar_ = bar;
+      running_ = running;
+      repaint();
+    }
+  }
+  void paint(juce::Graphics& g) override {
+    auto area = getLocalBounds().toFloat();
+    const int count = 16;
+    const float width = area.getWidth() / static_cast<float>(count);
+    for (int i = 0; i < count; ++i) {
+      auto led = juce::Rectangle<float>(area.getX() + width * static_cast<float>(i),
+                                        area.getY(), width - 5.0f, area.getHeight())
+                     .reduced(0.0f, 4.0f);
+      const bool active = running_ && i == step_ % count;
+      g.setColour(active ? kVioletSoft
+                         : (i % 4 == 0 ? juce::Colour::fromRGB(52, 48, 70)
+                                       : juce::Colour::fromRGB(34, 36, 44)));
+      g.fillRoundedRectangle(led, 2.5f);
+      if (active) {
+        g.setColour(kViolet.withAlpha(0.25f));
+        g.drawRoundedRectangle(led.expanded(2.0f), 3.5f, 1.5f);
+      }
+    }
+  }
+
+ private:
+  int step_ = -1;
+  int bar_ = -1;
+  bool running_ = false;
 };
 
 }  // namespace
 
+// ===========================================================================
+// Editor implementation
+// ===========================================================================
+
+struct AcnaPlaitboxAudioProcessorEditor::Impl {
+  Impl(AcnaPlaitboxAudioProcessor& p) : processor(p) {
+    lookAndFeel = std::make_unique<PlaitboxLookAndFeel>();
+
+    logoTitle.setText("ACNA", juce::dontSendNotification);
+    logoTitle.setFont(font(20.0f, true));
+    logoTitle.setColour(juce::Label::textColourId, kText);
+    logoTitle.setJustificationType(juce::Justification::bottomLeft);
+    logoSub.setText("PLAITBOX", juce::dontSendNotification);
+    logoSub.setFont(font(20.0f, true));
+    logoSub.setColour(juce::Label::textColourId, kVioletSoft);
+    logoSub.setJustificationType(juce::Justification::topLeft);
+    for (auto* label : {&logoTitle, &logoSub}) {
+      label->setInterceptsMouseClicks(false, false);
+    }
+
+    const juce::StringArray tabNames{"Generate", "Capture", "Compose", "Arrange",
+                                     "Mix", "Export"};
+    for (int i = 0; i < tabNames.size(); ++i) {
+      auto* tab = new TabButton(tabNames[i]);
+      tab->onClick = [this, i] { setTab(i); };
+      tabs.add(tab);
+    }
+
+    voicesValue.setText("16", juce::dontSendNotification);
+    generationValue.setText("Autonomous", juce::dontSendNotification);
+    compositionValue.setText("Hybrid", juce::dontSendNotification);
+    exportValue.setText("Everything", juce::dontSendNotification);
+    for (auto* label : {&voicesValue, &generationValue, &compositionValue,
+                        &exportValue}) {
+      label->setFont(font(12.0f));
+      label->setColour(juce::Label::textColourId, kText);
+      label->setJustificationType(juce::Justification::centredRight);
+    }
+
+    keyBox.addItemList({"A", "A#", "B", "C", "C#", "D", "D#", "E", "F", "F#", "G",
+                        "G#"}, 1);
+    scaleBox.addItemList(
+        [] {
+          juce::StringArray names;
+          for (int i = 0; i < 10; ++i) {
+            names.add(acna::scaleName(static_cast<acna::ScaleId>(i)));
+          }
+          return names;
+        }(),
+        1);
+
+    struct SliderSpec {
+      const char* id;
+      const char* name;
+    };
+    const SliderSpec specs[] = {{"density", "Density"},
+                                {"energy", "Energy"},
+                                {"complexity", "Complexity"},
+                                {"evolution", "Evolution"},
+                                {"stability", "Stability"},
+                                {"harmonicDrift", "Harmonic Drift"},
+                                {"swing", "Swing"}};
+    for (const auto& spec : specs) {
+      auto* slider = new juce::Slider(juce::Slider::LinearBar, juce::Slider::NoTextBox);
+      slider->setName(spec.name);
+      slider->setRange(0.0, 100.0, 0.1);
+      slider->setColour(juce::Slider::trackColourId, kViolet.withAlpha(0.75f));
+      slider->setLookAndFeel(lookAndFeel.get());
+      intentSliders.add(slider);
+      intentAttachments.push_back(
+          std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+              processor.parameters(), spec.id, *slider));
+    }
+
+    visualizer = std::make_unique<Visualizer>(processor);
+    stepLeds = std::make_unique<StepLeds>();
+
+    playButton = std::make_unique<IconButton>("PLAY");
+    playButton->onClick = [this] { processor.toggleTransport(); };
+    captureButton = std::make_unique<IconButton>("CAPTURE");
+    captureButton->setEnabled(false);
+    developButton = std::make_unique<IconButton>("DEVELOP");
+    developButton->setEnabled(false);
+
+    generatePower = std::make_unique<PowerButton>();
+    generatePower->onClick = [this] {
+      if (auto* param = processor.parameters().getParameter("generate")) {
+        param->setValueNotifyingHost(generatePower->getToggleState() ? 1.0f : 0.0f);
+      }
+    };
+    generatePower->setToggleState(true, juce::dontSendNotification);
+
+    regenerateButton = std::make_unique<IconButton>("SEED");
+    regenerateButton->onClick = [this] {
+      processor.generator().regenerate();
+      refreshInspector();
+    };
+
+    for (int i = 0; i < acna::kMaxVoices; ++i) {
+      auto* strip = new VoiceStrip(processor, i, [this](int index) {
+        selectedVoice = index;
+        refreshStripSelection();
+        refreshInspector();
+      });
+      strips.add(strip);
+    }
+
+    master_.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
+    master_.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+    master_.setColour(juce::Slider::rotarySliderFillColourId, kCyan);
+    masterLabel.setText("MASTER", juce::dontSendNotification);
+    masterLabel.setFont(font(9.0f, true));
+    masterLabel.setColour(juce::Label::textColourId, kDim);
+    masterLabel.setJustificationType(juce::Justification::centred);
+
+    for (int m = 0; m < acna::kModelCount; ++m) {
+      modelBox.addItem(juce::String(m + 1).paddedLeft('0', 2) + "  " +
+                           acna::modelInfo(m).name,
+                       m + 1);
+    }
+    modelBox.onChange = [this] {
+      acna::VoiceConfig config = processor.voiceConfig(selectedVoice);
+      config.model = modelBox.getSelectedId() - 1;
+      processor.setVoiceConfig(selectedVoice, config);
+    };
+
+    for (int r = 0; r < 8; ++r) {
+      roleBox.addItem(voiceRoleLabel(static_cast<acna::VoiceRole>(r)), r + 1);
+    }
+    roleBox.onChange = [this] {
+      acna::VoiceConfig config = processor.voiceConfig(selectedVoice);
+      config.role = static_cast<acna::VoiceRole>(roleBox.getSelectedId() - 1);
+      processor.setVoiceConfig(selectedVoice, config);
+    };
+
+    auto addParamSlider = [this](const juce::String& name) {
+      auto* slider = new juce::Slider(juce::Slider::LinearBar, juce::Slider::NoTextBox);
+      slider->setName(name);
+      slider->setRange(0.0, 1.0, 0.001);
+      slider->setColour(juce::Slider::trackColourId, kViolet.withAlpha(0.6f));
+      inspectorSliders.add(slider);
+      return slider;
+    };
+    harmonics_ = addParamSlider("Harmonics");
+    timbre_ = addParamSlider("Timbre");
+    morph_ = addParamSlider("Morph");
+    decay_ = addParamSlider("Decay");
+    lpg_ = addParamSlider("Colour");
+
+    auto bind = [this](juce::Slider* slider, float acna::VoiceConfig::*member) {
+      slider->onValueChange = [this, slider, member] {
+        acna::VoiceConfig config = processor.voiceConfig(selectedVoice);
+        config.*member = static_cast<float>(slider->getValue());
+        processor.setVoiceConfig(selectedVoice, config);
+      };
+    };
+    bind(harmonics_, &acna::VoiceConfig::harmonics);
+    bind(timbre_, &acna::VoiceConfig::timbre);
+    bind(morph_, &acna::VoiceConfig::morph);
+    bind(decay_, &acna::VoiceConfig::decay);
+    bind(lpg_, &acna::VoiceConfig::lpgColour);
+
+    pan_.setSliderStyle(juce::Slider::LinearBar);
+    pan_.setName("Pan");
+    pan_.setRange(-1.0, 1.0, 0.01);
+    pan_.setColour(juce::Slider::trackColourId, juce::Colour::fromRGB(70, 80, 100));
+    pan_.onValueChange = [this] {
+      acna::VoiceConfig config = processor.voiceConfig(selectedVoice);
+      config.pan = static_cast<float>(pan_.getValue());
+      processor.setVoiceConfig(selectedVoice, config);
+    };
+
+    muteButton.setButtonText("MUTE");
+    muteButton.setClickingTogglesState(true);
+    muteButton.onClick = [this] {
+      processor.setVoiceMute(selectedVoice, muteButton.getToggleState());
+    };
+    soloButton.setButtonText("SOLO");
+    soloButton.setClickingTogglesState(true);
+    soloButton.onClick = [this] {
+      processor.setVoiceSolo(selectedVoice, soloButton.getToggleState());
+    };
+    droneButton.setButtonText("DRONE");
+    droneButton.setClickingTogglesState(true);
+    droneButton.onClick = [this] {
+      acna::VoiceConfig config = processor.voiceConfig(selectedVoice);
+      config.gateMode = droneButton.getToggleState() ? acna::GateMode::Sustained
+                                                     : acna::GateMode::Enveloped;
+      processor.setVoiceConfig(selectedVoice, config);
+    };
+
+    auto& apvts = processor.parameters();
+    masterAttachment =
+        std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+            apvts, "masterGain", master_);
+    keyAttachment =
+        std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+            apvts, "root", keyBox);
+    scaleAttachment =
+        std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+            apvts, "scale", scaleBox);
+    midiModeBox.addItemList({"ROUND ROBIN", "VOICE PER CHANNEL"}, 1);
+    midiAttachment =
+        std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+            apvts, "midiMode", midiModeBox);
+
+    refreshInspector();
+  }
+
+  void setTab(int index) {
+    activeTab = juce::jlimit(0, tabs.size() - 1, index);
+    for (int i = 0; i < tabs.size(); ++i) {
+      tabs[i]->setActive(i == activeTab);
+    }
+    if (onTabChanged) {
+      onTabChanged();
+    }
+    repaintAll();
+  }
+
+  void refreshStripSelection() {
+    for (int i = 0; i < strips.size(); ++i) {
+      strips[i]->setSelected(i == selectedVoice);
+    }
+  }
+
+  void refreshInspector() {
+    const acna::VoiceConfig config = processor.voiceConfig(selectedVoice);
+    modelBox.setSelectedId(config.model + 1, juce::dontSendNotification);
+    roleBox.setSelectedId(static_cast<int>(config.role) + 1,
+                          juce::dontSendNotification);
+    harmonics_->setValue(config.harmonics, juce::dontSendNotification);
+    timbre_->setValue(config.timbre, juce::dontSendNotification);
+    morph_->setValue(config.morph, juce::dontSendNotification);
+    decay_->setValue(config.decay, juce::dontSendNotification);
+    lpg_->setValue(config.lpgColour, juce::dontSendNotification);
+    pan_.setValue(config.pan, juce::dontSendNotification);
+    muteButton.setToggleState(processor.voiceMute(selectedVoice),
+                              juce::dontSendNotification);
+    soloButton.setToggleState(processor.voiceSolo(selectedVoice),
+                              juce::dontSendNotification);
+    droneButton.setToggleState(config.gateMode == acna::GateMode::Sustained,
+                               juce::dontSendNotification);
+  }
+
+  void repaintAll() {
+    if (onRepaint) {
+      onRepaint();
+    }
+  }
+
+  void layout(juce::Rectangle<int> bounds) {
+    auto area = bounds;
+    auto header = area.removeFromTop(64);
+    auto console = area.removeFromBottom(200);
+    auto left = area.removeFromLeft(258);
+    auto right = area.removeFromRight(252);
+    auto centre = area.reduced(12, 10);
+
+    // ---- header ---------------------------------------------------------
+    auto headerArea = header.reduced(18, 0);
+    auto logo = headerArea.removeFromLeft(210);
+    logoTitle.setBounds(logo.removeFromTop(30).translated(0, 10));
+    logoSub.setBounds(logo.removeFromTop(20).translated(0, 12));
+
+    auto icons = headerArea.removeFromRight(96);
+    icons.removeFromTop(18);
+    headerArea.removeFromRight(12);
+    const int tabWidth = headerArea.getWidth() / juce::jmax(1, tabs.size());
+    for (auto* tab : tabs) {
+      tab->setBounds(headerArea.removeFromLeft(tabWidth).reduced(3, 0));
+    }
+
+    // ---- left column ----------------------------------------------------
+    auto leftArea = left.reduced(16, 14);
+    labelBounds[0] = leftArea.removeFromTop(14);
+    leftArea.removeFromTop(4);
+    voicesValue.setBounds(leftArea.removeFromTop(26));
+    leftArea.removeFromTop(10);
+
+    labelBounds[1] = leftArea.removeFromTop(14);
+    leftArea.removeFromTop(4);
+    generationValue.setBounds(leftArea.removeFromTop(26));
+    leftArea.removeFromTop(10);
+
+    labelBounds[2] = leftArea.removeFromTop(14);
+    leftArea.removeFromTop(4);
+    compositionValue.setBounds(leftArea.removeFromTop(26));
+    leftArea.removeFromTop(10);
+
+    labelBounds[3] = leftArea.removeFromTop(14);
+    leftArea.removeFromTop(4);
+    exportValue.setBounds(leftArea.removeFromTop(26));
+    leftArea.removeFromTop(14);
+
+    auto keyRow = leftArea.removeFromTop(26);
+    keyBox.setBounds(keyRow.removeFromLeft(keyRow.getWidth() / 2 - 5));
+    keyRow.removeFromLeft(10);
+    scaleBox.setBounds(keyRow);
+    leftArea.removeFromTop(12);
+
+    const int sliderCount = juce::jmax(1, intentSliders.size());
+    const int sliderHeight =
+        juce::jlimit(20, 30, leftArea.getHeight() / sliderCount);
+    for (auto* slider : intentSliders) {
+      slider->setBounds(leftArea.removeFromTop(sliderHeight).reduced(0, 2));
+    }
+
+    // ---- centre ---------------------------------------------------------
+    auto visual = centre.removeFromTop(centre.getHeight() - 66);
+    visualizer->setBounds(visual);
+    centre.removeFromTop(8);
+
+    auto transportRow = centre;
+    auto leftTransport = transportRow.removeFromLeft(286);
+    generatePower->setBounds(leftTransport.removeFromLeft(118));
+    leftTransport.removeFromLeft(9);
+    playButton->setBounds(leftTransport.removeFromLeft(70));
+    leftTransport.removeFromLeft(9);
+    regenerateButton->setBounds(leftTransport.removeFromLeft(70));
+
+    auto rightTransport = transportRow.removeFromRight(176);
+    captureButton->setBounds(rightTransport.removeFromLeft(83));
+    rightTransport.removeFromLeft(9);
+    developButton->setBounds(rightTransport);
+
+    stepLeds->setBounds(transportRow.reduced(20, 14));
+
+    // ---- right column ---------------------------------------------------
+    auto rightArea = right.reduced(16, 14);
+    sessionBounds = rightArea.removeFromTop(70);
+    rightArea.removeFromTop(10);
+
+    const int inspectorHeight = juce::jmin(rightArea.getHeight() - 132, 340);
+    inspectorBounds = rightArea.removeFromTop(inspectorHeight);
+    rightArea.removeFromTop(10);
+    telemetryBounds = rightArea;
+    auto inspector = inspectorBounds.reduced(10, 10);
+    auto titleRow = inspector.removeFromTop(16);
+    juce::ignoreUnused(titleRow);
+    inspector.removeFromTop(6);
+
+    auto modelRow = inspector.removeFromTop(26);
+    modelBox.setBounds(modelRow.removeFromLeft(modelRow.getWidth() * 3 / 5));
+    modelRow.removeFromLeft(8);
+    roleBox.setBounds(modelRow);
+    inspector.removeFromTop(6);
+
+    auto buttonRow = inspector.removeFromTop(24);
+    muteButton.setBounds(buttonRow.removeFromLeft(56));
+    buttonRow.removeFromLeft(6);
+    soloButton.setBounds(buttonRow.removeFromLeft(56));
+    buttonRow.removeFromLeft(6);
+    droneButton.setBounds(buttonRow.removeFromLeft(66));
+    inspector.removeFromTop(8);
+
+    juce::Slider* sliders[] = {harmonics_, timbre_, morph_, decay_, lpg_, &pan_};
+    for (auto* slider : sliders) {
+      slider->setBounds(inspector.removeFromTop(19));
+      inspector.removeFromTop(3);
+    }
+
+    // ---- console --------------------------------------------------------
+    auto consoleArea = console.reduced(16, 12);
+    auto stripsRow = consoleArea.removeFromTop(126);
+    auto masterArea = stripsRow.removeFromRight(110);
+    masterLabel.setBounds(masterArea.removeFromTop(14));
+    master_.setBounds(masterArea.reduced(8));
+
+    const int stripWidth = stripsRow.getWidth() / juce::jmax(1, strips.size());
+    for (auto* strip : strips) {
+      strip->setBounds(stripsRow.removeFromLeft(stripWidth).reduced(2, 0));
+    }
+
+    auto lower = consoleArea;
+    lower.removeFromTop(8);
+    midiModeBox.setBounds(lower.removeFromLeft(190).reduced(0, 8));
+  }
+
+  AcnaPlaitboxAudioProcessor& processor;
+  std::unique_ptr<PlaitboxLookAndFeel> lookAndFeel;
+
+  juce::Label logoTitle, logoSub;
+  juce::OwnedArray<TabButton> tabs;
+  int activeTab = 0;
+
+  juce::Label voicesValue, generationValue, compositionValue, exportValue;
+  juce::Rectangle<int> labelBounds[4];
+  juce::Rectangle<int> sessionBounds, inspectorBounds, telemetryBounds;
+
+  juce::ComboBox keyBox, scaleBox, midiModeBox;
+  juce::OwnedArray<juce::Slider> intentSliders;
+  std::vector<std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>>
+      intentAttachments;
+
+  std::unique_ptr<Visualizer> visualizer;
+  std::unique_ptr<StepLeds> stepLeds;
+  std::unique_ptr<IconButton> playButton, captureButton, developButton,
+      regenerateButton;
+  std::unique_ptr<PowerButton> generatePower;
+
+  juce::OwnedArray<VoiceStrip> strips;
+  int selectedVoice = 0;
+
+  juce::Slider master_;
+  juce::Label masterLabel;
+
+  juce::ComboBox modelBox, roleBox;
+  juce::OwnedArray<juce::Slider> inspectorSliders;
+  juce::Slider* harmonics_ = nullptr;
+  juce::Slider* timbre_ = nullptr;
+  juce::Slider* morph_ = nullptr;
+  juce::Slider* decay_ = nullptr;
+  juce::Slider* lpg_ = nullptr;
+  juce::Slider pan_;
+  juce::TextButton muteButton, soloButton, droneButton;
+
+  std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>
+      masterAttachment;
+  std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment>
+      keyAttachment, scaleAttachment, midiAttachment;
+
+  std::function<void()> onRepaint;
+  std::function<void()> onTabChanged;
+};
+
+// ===========================================================================
+// Editor
+// ===========================================================================
+
 AcnaPlaitboxAudioProcessorEditor::AcnaPlaitboxAudioProcessorEditor(
     AcnaPlaitboxAudioProcessor& processor)
     : AudioProcessorEditor(&processor),
-      processor_(processor),
-      keyboard_(processor.keyboardState(), juce::MidiKeyboardComponent::horizontalKeyboard) {
-  titleLabel_.setText("ACNA PLAITBOX", juce::dontSendNotification);
-  titleLabel_.setFont(font(26.0f, true));
-  titleLabel_.setColour(juce::Label::textColourId, kText);
-  addAndMakeVisible(titleLabel_);
+      impl_(std::make_unique<Impl>(processor)),
+      processor_(processor) {
+  impl_->onRepaint = [this] { repaint(); };
+  impl_->onTabChanged = [this] { resized(); };
 
-  subtitleLabel_.setText("16-voice Plaits engine  |  M1 standalone / VST3",
-                         juce::dontSendNotification);
-  subtitleLabel_.setFont(font(12.0f));
-  subtitleLabel_.setColour(juce::Label::textColourId, kTextDim);
-  addAndMakeVisible(subtitleLabel_);
+  setLookAndFeel(impl_->lookAndFeel.get());
+  setSize(1200, 800);
 
-  masterLabel_.setText("MASTER", juce::dontSendNotification);
-  masterLabel_.setFont(font(10.0f, true));
-  masterLabel_.setColour(juce::Label::textColourId, kTextDim);
-  masterLabel_.setJustificationType(juce::Justification::centred);
-  addAndMakeVisible(masterLabel_);
-
-  masterGain_.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
-  masterGain_.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 64, 16);
-  masterGain_.setColour(juce::Slider::rotarySliderFillColourId, kAccent);
-  masterGain_.setColour(juce::Slider::textBoxTextColourId, kText);
-  masterGain_.setColour(juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
-  masterGain_.setTextValueSuffix(" dB");
-  addAndMakeVisible(masterGain_);
-  masterAttachment_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
-      processor_.parameters(), "masterGain", masterGain_);
-
-  midiMode_.addItemList({"VOICE PER CHANNEL", "ROUND ROBIN"}, 1);
-  midiMode_.setColour(juce::ComboBox::backgroundColourId, kPanelAlt);
-  midiMode_.setColour(juce::ComboBox::textColourId, kText);
-  midiMode_.setColour(juce::ComboBox::outlineColourId,
-                      juce::Colour::fromRGB(48, 54, 64));
-  addAndMakeVisible(midiMode_);
-  midiAttachment_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
-      processor_.parameters(), "midiMode", midiMode_);
-
-  panicButton_.setColour(juce::TextButton::buttonColourId, kPanelAlt);
-  panicButton_.setColour(juce::TextButton::textColourOffId, kText);
-  panicButton_.onClick = [this] { processor_.panic(); };
-  addAndMakeVisible(panicButton_);
-
-  statusLabel_.setFont(font(11.0f));
-  statusLabel_.setColour(juce::Label::textColourId, kTextDim);
-  statusLabel_.setJustificationType(juce::Justification::centredRight);
-  addAndMakeVisible(statusLabel_);
-
-  keyboard_.setAvailableRange(24, 96);
-  keyboard_.setKeyWidth(22.0f);
-  keyboard_.setColour(juce::MidiKeyboardComponent::whiteNoteColourId,
-                      juce::Colour::fromRGB(210, 216, 226));
-  keyboard_.setColour(juce::MidiKeyboardComponent::blackNoteColourId,
-                      juce::Colour::fromRGB(28, 32, 39));
-  keyboard_.setColour(juce::MidiKeyboardComponent::keyDownOverlayColourId, kAccent);
-  keyboard_.setColour(juce::MidiKeyboardComponent::shadowColourId,
-                      juce::Colours::transparentBlack);
-  addAndMakeVisible(keyboard_);
-
-  for (int i = 0; i < acna::kMaxVoices; ++i) {
-    auto* card = new VoiceCard(processor_, i);
-    cards_.add(card);
-    addAndMakeVisible(card);
+  addAndMakeVisible(impl_->logoTitle);
+  addAndMakeVisible(impl_->logoSub);
+  for (auto* tab : impl_->tabs) {
+    addAndMakeVisible(tab);
   }
+  addAndMakeVisible(impl_->voicesValue);
+  addAndMakeVisible(impl_->generationValue);
+  addAndMakeVisible(impl_->compositionValue);
+  addAndMakeVisible(impl_->exportValue);
+  addAndMakeVisible(impl_->keyBox);
+  addAndMakeVisible(impl_->scaleBox);
+  for (auto* slider : impl_->intentSliders) {
+    addAndMakeVisible(slider);
+  }
+  addAndMakeVisible(*impl_->visualizer);
+  addAndMakeVisible(*impl_->stepLeds);
+  addAndMakeVisible(*impl_->playButton);
+  addAndMakeVisible(*impl_->captureButton);
+  addAndMakeVisible(*impl_->developButton);
+  addAndMakeVisible(*impl_->regenerateButton);
+  addAndMakeVisible(*impl_->generatePower);
+  for (auto* strip : impl_->strips) {
+    addAndMakeVisible(strip);
+  }
+  addAndMakeVisible(impl_->master_);
+  addAndMakeVisible(impl_->masterLabel);
+  addAndMakeVisible(impl_->modelBox);
+  addAndMakeVisible(impl_->roleBox);
+  for (auto* slider : impl_->inspectorSliders) {
+    addAndMakeVisible(slider);
+  }
+  addAndMakeVisible(impl_->pan_);
+  addAndMakeVisible(impl_->muteButton);
+  addAndMakeVisible(impl_->soloButton);
+  addAndMakeVisible(impl_->droneButton);
+  addAndMakeVisible(impl_->midiModeBox);
 
-  // Must come after all children exist: the first resized() call lays them out.
-  setSize(980, 706);
-
-  startTimerHz(15);
+  impl_->tabs[0]->setActive(true);
+  impl_->refreshStripSelection();
+  startTimerHz(30);
 }
 
 AcnaPlaitboxAudioProcessorEditor::~AcnaPlaitboxAudioProcessorEditor() {
   stopTimer();
-}
-
-void AcnaPlaitboxAudioProcessorEditor::timerCallback() {
-  peak_ = juce::jmax(processor_.outputPeak(), peak_ * 0.86f);
-  peakDecay_ = peak_;
-
-  const double cpu = processor_.cpuUsage() * 100.0;
-  const int active = processor_.voices().activeVoiceCount();
-  statusLabel_.setText(
-      juce::String::formatted("%d / 16 voices   CPU %.1f%%   peak %.1f dB", active, cpu,
-                              juce::Decibels::gainToDecibels(peak_, -100.0f)),
-      juce::dontSendNotification);
-  repaint();
-
-  for (int i = 0; i < cards_.size(); ++i) {
-    cards_[i]->repaint();
-  }
+  setLookAndFeel(nullptr);
 }
 
 void AcnaPlaitboxAudioProcessorEditor::paint(juce::Graphics& g) {
-  g.fillAll(kBackground);
+  g.fillAll(kBg);
 
-  // Header plate.
-  auto header = getLocalBounds().removeFromTop(96).toFloat();
-  g.setColour(juce::Colour::fromRGB(23, 27, 33));
+  auto bounds = getLocalBounds();
+  auto header = bounds.removeFromTop(64);
+  auto console = bounds.removeFromBottom(200);
+  auto left = bounds.removeFromLeft(258);
+  auto right = bounds.removeFromRight(252);
+
+  g.setColour(juce::Colour::fromRGB(16, 17, 22));
   g.fillRect(header);
+  g.setColour(kStroke.withAlpha(0.8f));
+  g.drawHorizontalLine(header.getBottom() - 1, 0.0f,
+                       static_cast<float>(getWidth()));
 
-  g.setColour(kAccent.withAlpha(0.35f));
-  g.fillRect(0.0f, header.getBottom() - 1.0f, static_cast<float>(getWidth()), 1.0f);
+  g.setColour(juce::Colour::fromRGB(16, 17, 22));
+  g.fillRect(console);
+  g.setColour(kStroke.withAlpha(0.8f));
+  g.drawHorizontalLine(console.getY(), 0.0f, static_cast<float>(getWidth()));
 
-  // Output meter inside the header, below the status line.
-  const float meterX = 438.0f;
-  const float meterWidth = static_cast<float>(getWidth()) - meterX - 132.0f;
-  juce::Rectangle<float> meter(meterX, 82.0f, meterWidth, 5.0f);
-  g.setColour(juce::Colour::fromRGB(40, 46, 55));
-  g.fillRoundedRectangle(meter, 3.0f);
-  const float level = juce::jlimit(0.0f, 1.0f, peakDecay_);
-  if (level > 0.0f) {
-    g.setColour(level > 0.98f ? kMute : kAccent);
-    g.fillRoundedRectangle(meter.withWidth(meter.getWidth() * level), 3.0f);
+  g.setColour(juce::Colour::fromRGB(14, 15, 19));
+  g.fillRect(left);
+  g.fillRect(right);
+  g.setColour(kStroke.withAlpha(0.6f));
+  g.drawVerticalLine(left.getRight() - 1, static_cast<float>(header.getBottom()),
+                     static_cast<float>(console.getY()));
+  g.drawVerticalLine(right.getX(), static_cast<float>(header.getBottom()),
+                     static_cast<float>(console.getY()));
+
+  g.setColour(kDim);
+  g.setFont(font(9.5f, true));
+  const char* labels[] = {"VOICES", "GENERATION", "COMPOSITION", "EXPORT"};
+  for (int i = 0; i < 4; ++i) {
+    g.drawText(labels[i], impl_->labelBounds[i], juce::Justification::centredLeft);
+  }
+
+  // Session panel.
+  {
+    auto panel = impl_->sessionBounds;
+    drawPanel(g, panel, true);
+    auto inner = panel.reduced(12, 10);
+    g.setColour(kDim);
+    g.setFont(font(9.5f, true));
+    g.drawText("SESSION", inner.removeFromTop(14), juce::Justification::centredLeft);
+
+    g.setFont(font(11.0f));
+    auto line = [&](const juce::String& key, const juce::String& value) {
+      auto row = inner.removeFromTop(14);
+      g.setColour(kDim);
+      g.drawText(key, row, juce::Justification::centredLeft);
+      g.setColour(kText);
+      g.drawText(value, row, juce::Justification::centredRight);
+    };
+    line("Bar", juce::String(impl_->processor.generator().currentBar()));
+    line("Tempo", juce::String(impl_->processor.generator().tempo(), 0) + " bpm");
+    line("Seed", juce::String::toHexString(
+                     static_cast<int>(impl_->processor.generator().seed()))
+                     .paddedLeft('0', 8)
+                     .toUpperCase());
+  }
+
+  // Inspector panel.
+  {
+    auto panel = impl_->inspectorBounds;
+    drawPanel(g, panel);
+    auto inner = panel.reduced(12, 10);
+    g.setColour(kDim);
+    g.setFont(font(9.5f, true));
+    g.drawText("VOICE " + juce::String(impl_->selectedVoice + 1) + "  /  DETAILS",
+               inner.removeFromTop(14), juce::Justification::centredLeft);
+
+    // Descriptive footer: what the selected voice is doing right now.
+    auto footer = panel.reduced(12, 10).removeFromBottom(54);
+    const acna::VoiceConfig config = impl_->processor.voiceConfig(impl_->selectedVoice);
+    g.setColour(kText);
+    g.setFont(font(11.0f, true));
+    g.drawText(acna::modelInfo(config.model).name, footer.removeFromTop(16),
+               juce::Justification::centredLeft);
+    g.setColour(kDim);
+    g.setFont(font(10.0f));
+    g.drawFittedText(
+        juce::String(voiceRoleLabel(config.role)) + "  ·  " +
+            acna::modelInfo(config.model).primaryUse + "  ·  aux " +
+            juce::String(juce::roundToInt(config.auxSend * 100.0f)) + "%",
+        footer, juce::Justification::topLeft, 2);
+  }
+
+  // Console footer: MIDI routing label and pad hint.
+  {
+    auto console = getLocalBounds().removeFromBottom(200);
+    auto footer = console.reduced(18, 0).removeFromBottom(30);
+    footer.removeFromLeft(206);  // leave space for the combo itself
+    g.setColour(kDim.withAlpha(0.8f));
+    g.setFont(font(9.0f));
+    g.drawText("CLICK PAD: SELECT   |   SHIFT-CLICK: MUTE", footer,
+               juce::Justification::centredLeft);
+  }
+
+  // Telemetry panel.
+  if (!impl_->telemetryBounds.isEmpty()) {
+    auto panel = impl_->telemetryBounds;
+    drawPanel(g, panel, true);
+    auto inner = panel.reduced(12, 10);
+    g.setColour(kDim);
+    g.setFont(font(9.5f, true));
+    g.drawText("ENGINE", inner.removeFromTop(14), juce::Justification::centredLeft);
+    g.setFont(font(11.0f));
+
+    auto row = [&](const juce::String& key, const juce::String& value) {
+      auto line = inner.removeFromTop(16);
+      g.setColour(kDim);
+      g.drawText(key, line, juce::Justification::centredLeft);
+      g.setColour(kText);
+      g.drawText(value, line, juce::Justification::centredRight);
+    };
+
+    row("Voices active",
+        juce::String(impl_->processor.voices().activeVoiceCount()) + " / 16");
+    row("CPU", juce::String(impl_->processor.cpuUsage() * 100.0, 1) + " %");
+    row("Peak", juce::String(impl_->processor.outputPeak() > 0.0f
+                                 ? juce::Decibels::gainToDecibels(
+                                       impl_->processor.outputPeak())
+                                 : -100.0f,
+                             1) +
+                    " dB");
+    row("Master", juce::String(impl_->master_.getValue(), 1) + " dB");
+
+    inner.removeFromTop(6);
+    g.setColour(kDim.withAlpha(0.85f));
+    g.setFont(font(9.5f));
+    g.drawFittedText(
+        "Autonomous engine: Euclidean layers, evolving motifs, harmonic drift.",
+        inner.removeFromTop(30), juce::Justification::topLeft, 2);
+  }
+
+  if (impl_->activeTab != 0) {
+    auto body = getLocalBounds();
+    body.removeFromTop(64);
+    body.removeFromBottom(200);
+    body = body.reduced(260, 40);
+    drawPanel(g, body, true);
+    g.setColour(kText);
+    g.setFont(font(20.0f, true));
+    const char* names[] = {"GENERATE", "CAPTURE", "COMPOSE", "ARRANGE", "MIX",
+                           "EXPORT"};
+    g.drawText(names[impl_->activeTab], body, juce::Justification::centred);
+    g.setColour(kDim);
+    g.setFont(font(12.0f));
+    g.drawText("Planned for a later milestone", body.translated(0, 26),
+               juce::Justification::centred);
   }
 }
 
 void AcnaPlaitboxAudioProcessorEditor::resized() {
-  auto area = getLocalBounds();
+  impl_->layout(getLocalBounds());
+}
 
-  auto header = area.removeFromTop(96).reduced(18, 10);
-  auto titleArea = header.removeFromLeft(420);
-  titleLabel_.setBounds(titleArea.removeFromTop(38));
-  subtitleLabel_.setBounds(titleArea.removeFromTop(18));
+void AcnaPlaitboxAudioProcessorEditor::timerCallback() {
+  const bool running = processor_.generator().running() &&
+                       processor_.generator().generating();
+  impl_->playButton->setButtonText(running ? "PAUSE" : "PLAY");
 
-  auto masterArea = header.removeFromRight(96);
-  masterLabel_.setBounds(masterArea.removeFromTop(14));
-  masterGain_.setBounds(masterArea);
+  impl_->visualizer->push(processor_.outputPeak() * 3.0f);
+  impl_->stepLeds->setState(processor_.generator().currentStep(),
+                            processor_.generator().currentBar(),
+                            running);
 
-  auto controls = header;
-  auto topRow = controls.removeFromTop(32);
-  midiMode_.setBounds(topRow.removeFromLeft(210));
-  topRow.removeFromLeft(8);
-  panicButton_.setBounds(topRow.removeFromLeft(78));
+  for (int i = 0; i < impl_->strips.size(); ++i) {
+    impl_->strips[i]->setActivity(processor_.generator().activity(i));
+    impl_->strips[i]->updateFromProcessor();
+  }
 
-  controls.removeFromTop(8);
-  statusLabel_.setBounds(controls.removeFromTop(18));
+  if (auto* param = processor_.parameters().getParameter("generate")) {
+    impl_->generatePower->setToggleState(param->getValue() > 0.5f,
+                                         juce::dontSendNotification);
+  }
 
-  auto footer = area.removeFromBottom(96);
-  keyboard_.setBounds(footer.reduced(18, 12));
-
-  auto grid = area.reduced(16, 12);
-  const int columns = 4;
-  const int cardWidth = grid.getWidth() / columns;
-  const int cardHeight = grid.getHeight() / 4;
-
-  for (int i = 0; i < cards_.size(); ++i) {
-    const int column = i % columns;
-    const int row = i / columns;
-    cards_[i]->setBounds(grid.getX() + column * cardWidth,
-                         grid.getY() + row * cardHeight, cardWidth, cardHeight);
-    cards_[i]->setBounds(cards_[i]->getBounds().reduced(4));
+  if (impl_->activeTab == 0) {
+    // The session panel shows live bar/tempo/seed values.
+    repaint(impl_->sessionBounds);
   }
 }

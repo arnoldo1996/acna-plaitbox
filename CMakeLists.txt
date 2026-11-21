@@ -84,6 +84,8 @@ endif()
 
 add_library(acna_core STATIC
   Source/Core/ModelCatalog.cpp
+  Source/Generation/Musical.cpp
+  Source/Generation/GenerativeEngine.cpp
   Source/Core/WavWriter.cpp
   Source/DSP/PlaitsAdapter.cpp
   Source/DSP/VoiceInstance.cpp
@@ -105,6 +107,9 @@ if(ACNA_BUILD_TOOLS)
 
   add_executable(acna_demo Tools/demo/main.cpp)
   target_link_libraries(acna_demo PRIVATE acna_core)
+
+  add_executable(acna_generate Tools/generate/main.cpp)
+  target_link_libraries(acna_generate PRIVATE acna_core)
 
   add_executable(acna_soak Tools/soak/main.cpp)
   target_link_libraries(acna_soak PRIVATE acna_core)

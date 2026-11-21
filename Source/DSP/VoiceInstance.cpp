@@ -27,6 +27,7 @@ bool differs(const DspParameters& a, const DspParameters& b) {
 DspParameters fromConfig(const VoiceConfig& config) {
   DspParameters p;
   p.model = config.model;
+  p.role = static_cast<int>(config.role);
   p.gateMode = config.gateMode;
   p.enabled = config.enabled;
   p.harmonics = config.harmonics;
@@ -89,12 +90,14 @@ void VoiceInstance::applyConfig() {
 
 bool VoiceInstance::noteOn(float midiNote,
                            float velocity,
-                           float durationSeconds) {
+                           float durationSeconds,
+                           int sampleOffset) {
   VoiceEvent event;
   event.type = VoiceEvent::Type::NoteOn;
   event.note = midiNote;
   event.velocity = velocity;
   event.duration = durationSeconds;
+  event.sampleOffset = sampleOffset;
   if (!events_.push(event)) {
     droppedEvents_.fetch_add(1, std::memory_order_relaxed);
     return false;
@@ -102,9 +105,10 @@ bool VoiceInstance::noteOn(float midiNote,
   return true;
 }
 
-bool VoiceInstance::noteOff() {
+bool VoiceInstance::noteOff(int sampleOffset) {
   VoiceEvent event;
   event.type = VoiceEvent::Type::NoteOff;
+  event.sampleOffset = sampleOffset;
   if (!events_.push(event)) {
     droppedEvents_.fetch_add(1, std::memory_order_relaxed);
     return false;
@@ -112,9 +116,10 @@ bool VoiceInstance::noteOff() {
   return true;
 }
 
-bool VoiceInstance::allNotesOff() {
+bool VoiceInstance::allNotesOff(int sampleOffset) {
   VoiceEvent event;
   event.type = VoiceEvent::Type::AllNotesOff;
+  event.sampleOffset = sampleOffset;
   if (!events_.push(event)) {
     droppedEvents_.fetch_add(1, std::memory_order_relaxed);
     return false;
@@ -191,17 +196,83 @@ void VoiceInstance::render(float* interleaved,
     return;
   }
 
-  // ---- consume events ---------------------------------------------------
+  // ---- consume events, keeping their sample offsets ---------------------
+  struct PendingEvent {
+    VoiceEvent event;
+    int offset = 0;
+  };
+  constexpr int kMaxEvents = 32;
+  PendingEvent pending[kMaxEvents];
+  int pendingCount = 0;
+
   VoiceEvent event;
-  while (events_.pop(&event)) {
-    handleEvent(event);
+  while (pendingCount < kMaxEvents && events_.pop(&event)) {
+    pending[pendingCount].event = event;
+    pending[pendingCount].offset =
+        std::max(0, std::min(numFrames - 1, event.sampleOffset));
+    ++pendingCount;
+  }
+
+  // Insertion sort: event counts are tiny and this keeps the audio path
+  // allocation free.
+  for (int i = 1; i < pendingCount; ++i) {
+    PendingEvent key = pending[i];
+    int j = i - 1;
+    while (j >= 0 && pending[j].offset > key.offset) {
+      pending[j + 1] = pending[j];
+      --j;
+    }
+    pending[j + 1] = key;
   }
 
   // ---- adopt the latest parameter snapshot ------------------------------
   syncParameters();
 
-  if (!active_.load(std::memory_order_acquire)) {
-    peak_.store(0.0f, std::memory_order_relaxed);
+  // ---- render, applying events at their exact sample position -----------
+  blockPeak_ = 0.0f;
+  int position = 0;
+  for (int i = 0; i < pendingCount; ++i) {
+    if (pending[i].offset > position) {
+      renderChunk(interleaved, position, pending[i].offset - position, numChannels,
+                  gainLeft, gainRight);
+      position = pending[i].offset;
+    }
+    handleEvent(pending[i].event);
+  }
+  if (position < numFrames) {
+    renderChunk(interleaved, position, numFrames - position, numChannels, gainLeft,
+                gainRight);
+  }
+
+  peak_.store(blockPeak_, std::memory_order_relaxed);
+
+  // ---- activity / tail handling ----------------------------------------
+  if (!gateOpen_.load(std::memory_order_acquire)) {
+    if (blockPeak_ > kSilenceThreshold) {
+      idleSamples_ = 0;
+    } else {
+      idleSamples_ += numFrames;
+      const bool silentLongEnough =
+          idleSamples_ > static_cast<int>(kSilenceHoldSeconds * sampleRate_);
+      const bool tailExpired =
+          samplesSinceStart_ > static_cast<int64_t>(kMaxTailSeconds * sampleRate_);
+      if (silentLongEnough || tailExpired) {
+        active_.store(false, std::memory_order_release);
+        blockPeak_ = 0.0f;
+      }
+    }
+  } else {
+    idleSamples_ = 0;
+  }
+}
+
+void VoiceInstance::renderChunk(float* interleaved,
+                                int startSample,
+                                int numFrames,
+                                int numChannels,
+                                float gainLeft,
+                                float gainRight) {
+  if (!active_.load(std::memory_order_acquire) || numFrames <= 0) {
     return;
   }
 
@@ -243,38 +314,18 @@ void VoiceInstance::render(float* interleaved,
   const float left = panGain(audioParams_.pan, false) * gainLeft;
   const float right = panGain(audioParams_.pan, true) * gainRight;
 
-  float blockPeak = 0.0f;
   for (int i = 0; i < numFrames; ++i) {
     const float mono =
         (outBuffer_[static_cast<size_t>(i)] * outSend +
          auxBuffer_[static_cast<size_t>(i)] * auxSend) *
         levelSmoothed_ * velocityGain_;
-    interleaved[static_cast<size_t>(i) * numChannels + 0] += mono * left;
+    const size_t outIndex =
+        static_cast<size_t>(startSample + i) * static_cast<size_t>(numChannels);
+    interleaved[outIndex] += mono * left;
     if (numChannels > 1) {
-      interleaved[static_cast<size_t>(i) * numChannels + 1] += mono * right;
+      interleaved[outIndex + 1] += mono * right;
     }
-    blockPeak = std::max(blockPeak, std::fabs(mono));
-  }
-  peak_.store(blockPeak, std::memory_order_relaxed);
-
-  // ---- activity / tail handling ----------------------------------------
-  if (!gateOpen_.load(std::memory_order_acquire)) {
-    if (blockPeak > kSilenceThreshold) {
-      idleSamples_ = 0;
-    } else {
-      idleSamples_ += numFrames;
-      const bool silentLongEnough =
-          idleSamples_ > static_cast<int>(kSilenceHoldSeconds * sampleRate_);
-      const bool tailExpired =
-          samplesSinceStart_ >
-          static_cast<int64_t>(kMaxTailSeconds * sampleRate_);
-      if (silentLongEnough || tailExpired) {
-        active_.store(false, std::memory_order_release);
-        peak_.store(0.0f, std::memory_order_relaxed);
-      }
-    }
-  } else {
-    idleSamples_ = 0;
+    blockPeak_ = std::max(blockPeak_, std::fabs(mono));
   }
 }
 

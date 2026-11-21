@@ -161,6 +161,11 @@ bool GenerativeEngine::motifReprise(int voice) const {
              std::memory_order_relaxed) != 0;
 }
 
+void GenerativeEngine::setNoteCallback(
+    std::function<void(const NoteRecord&)> callback) {
+  noteCallback_ = std::move(callback);
+}
+
 void GenerativeEngine::publishMotif(int voice) {
   const VoiceState& state = states_[voice];
   const size_t index = static_cast<size_t>(voice);
@@ -375,6 +380,17 @@ void GenerativeEngine::fireVoice(int voice, VoiceManager& voices, int sampleOffs
                     sampleOffset);
     state.activity = std::max(state.activity, velocity);
     notesEmitted_.fetch_add(1, std::memory_order_relaxed);
+
+    if (noteCallback_) {
+      NoteRecord record;
+      record.voice = voice;
+      record.note = static_cast<int>(std::lround(note));
+      record.velocity = std::max(0.05f, std::min(1.0f, velocity));
+      record.startBeats = static_cast<double>(globalStep_) /
+                          static_cast<double>(std::max(1, intent_.stepsPerBeat));
+      record.durationBeats = held ? 4.0 : std::max(0.25, steps);
+      noteCallback_(record);
+    }
   };
 
   switch (role) {

@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include <juce_audio_processors/juce_audio_processors.h>
@@ -12,6 +13,7 @@
 #include "Core/Types.h"
 #include "DSP/VoiceManager.h"
 #include "Capture/Chronicle.h"
+#include "Export/OfflineRenderer.h"
 #include "Generation/GenerativeEngine.h"
 #include "Generation/Musical.h"
 
@@ -103,6 +105,31 @@ class AcnaPlaitboxAudioProcessor : public juce::AudioProcessor {
   // Applies capture settings from the parameters. Call from the message thread.
   void syncCaptureSettings();
 
+  // ---- export (M5) ------------------------------------------------------
+  struct ExportState {
+    bool running = false;
+    float progress = 0.0f;
+    bool finished = false;
+    bool ok = false;
+    bool cancelled = false;
+    std::string folder;
+    std::string error;
+    int midiNotes = 0;
+    double seconds = 0.0;
+    std::vector<acna::SectionSpan> sections;
+  };
+
+  void startExport(int bars, bool stems, bool midi, bool loops, bool float32,
+                   int variations);
+  void cancelExport();
+  bool exportRunning() const { return exportRunning_.load(std::memory_order_relaxed); }
+  float exportProgress() const {
+    return exportProgress_.load(std::memory_order_relaxed);
+  }
+  ExportState exportState() const;
+  std::vector<std::string> exportFolders() const;
+  void revealExportsFolder() const;
+
   void panic();
   float outputPeak() const { return outputPeak_.load(std::memory_order_relaxed); }
   double cpuUsage() const { return loadMeasurer_.getLoadAsProportion(); }
@@ -130,6 +157,14 @@ class AcnaPlaitboxAudioProcessor : public juce::AudioProcessor {
   std::vector<float> captureInterleaved_;
   double captureWindowCached_ = -1.0;
   bool capturePrepared_ = false;
+
+  std::string exportDirectory_;
+  std::thread exportThread_;
+  std::atomic<bool> exportRunning_{false};
+  std::atomic<bool> exportCancel_{false};
+  std::atomic<float> exportProgress_{0.0f};
+  mutable std::mutex exportStateMutex_;
+  ExportState exportState_;
 
   std::atomic<bool> standaloneTransport_{false};
   acna::MusicalIntent lastSentIntent_{};

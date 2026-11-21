@@ -272,6 +272,51 @@ int main() {
     temp.deleteRecursively();
   }
 
+  // ---- offline export ---------------------------------------------------
+  {
+    const auto temp = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                          .getChildFile("acna_smoke_exports");
+    temp.deleteRecursively();
+    temp.createDirectory();
+#if defined(_WIN32)
+    _putenv_s("ACNA_EXPORT_DIR", temp.getFullPathName().toRawUTF8());
+#else
+    setenv("ACNA_EXPORT_DIR", temp.getFullPathName().toRawUTF8(), 1);
+#endif
+
+    AcnaPlaitboxAudioProcessor exporter;
+    exporter.setPlayConfigDetails(0, 2, kRate, kBlock);
+    exporter.prepareToPlay(kRate, kBlock);
+    exporter.startExport(2, true, true, true, true, 1);
+
+    int guard = 0;
+    while (exporter.exportRunning() && guard++ < 3000) {
+      juce::Thread::sleep(10);
+    }
+    const auto state = exporter.exportState();
+    std::printf("  export: ok=%d seconds=%.1f midi=%d folder=%s\n",
+                static_cast<int>(state.ok), state.seconds, state.midiNotes,
+                state.folder.c_str());
+    check(state.ok, "export completes");
+    check(state.midiNotes > 0, "export writes midi notes");
+    check(juce::File(juce::String(state.folder))
+              .getChildFile("MASTER")
+              .getChildFile("composition.wav")
+              .existsAsFile(),
+          "export writes a master wav");
+    check(juce::File(juce::String(state.folder))
+              .getChildFile("STEMS")
+              .getChildFile("voice_01.wav")
+              .existsAsFile(),
+          "export writes stems");
+    check(juce::File(juce::String(state.folder))
+              .getChildFile("manifest.json")
+              .existsAsFile(),
+          "export writes a manifest");
+
+    temp.deleteRecursively();
+  }
+
   std::printf("-----------------------------\n");
   std::printf("%s\n", failures == 0 ? "PASS" : "FAIL");
   return failures == 0 ? 0 : 1;

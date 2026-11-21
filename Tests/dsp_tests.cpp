@@ -17,7 +17,9 @@
 
 #include "Core/ParameterPublisher.h"
 #include "Core/SpscQueue.h"
-#include "Capture/Chronicle.h"`r`n#include "Core/Types.h"
+#include "Capture/Chronicle.h"
+#include "Export/OfflineRenderer.h"
+#include "Core/Types.h"
 #include "Generation/GenerativeEngine.h"
 #include "Generation/Musical.h"
 #include "Core/WavWriter.h"
@@ -752,6 +754,87 @@ void testChronicle() {
   fs::remove_all(dir, ec);
 }
 
+void testOfflineExport() {
+  std::printf("offline export\n");
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "acna_export_test";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+
+  acna::ExportSettings settings;
+  settings.bars = 4;
+  settings.bpm = 120.0;
+  settings.sampleRate = 48000.0;
+  settings.stems = true;
+  settings.midi = true;
+  settings.loops = true;
+  settings.variations = 1;
+  settings.seed = 0x1234abcd;
+  settings.intent.density = 0.6f;
+  settings.intent.energy = 0.6f;
+  settings.intent.evolution = 0.6f;
+
+  for (int i = 0; i < acna::kMaxVoices; ++i) {
+    acna::VoiceConfig config;
+    config.id = i;
+    config.model = i % acna::kModelCount;
+    config.role = i < 2 ? acna::VoiceRole::Drone
+                        : (i < 8 ? acna::VoiceRole::Melody
+                                 : acna::VoiceRole::Percussion);
+    config.gateMode = i < 2 ? acna::GateMode::Sustained
+                            : acna::GateMode::Enveloped;
+    config.level = 0.55f;
+    config.pan = -0.8f + 1.6f * (static_cast<float>(i) / 15.0f);
+    settings.voices.push_back(config);
+  }
+
+  acna::OfflineRenderer renderer;
+  const auto result = renderer.render(settings, dir.string());
+  CHECK(result.ok);
+  CHECK(!result.folder.empty());
+  CHECK(result.midiNotes > 0);
+  CHECK(result.sections.size() >= 1);
+
+  const fs::path folder(result.folder);
+  CHECK(fs::exists(folder / "MASTER" / "composition.wav"));
+  CHECK(fs::exists(folder / "STEMS" / "voice_01.wav"));
+  CHECK(fs::exists(folder / "MIDI" / "composition.mid"));
+  CHECK(fs::exists(folder / "manifest.json"));
+  CHECK(fs::exists(folder / "README.txt"));
+
+  if (fs::exists(folder / "MASTER" / "composition.wav")) {
+    const auto size = fs::file_size(folder / "MASTER" / "composition.wav", ec);
+    // 4 bars + 2 tail bars at 120 bpm = 12 s of stereo float32.
+    const double seconds = static_cast<double>(size - 46) / 8.0 / 48000.0;
+    std::printf("  master: %.2f s, %d midi notes, %zu sections\n", seconds,
+                result.midiNotes, result.sections.size());
+    CHECK(seconds > 11.5 && seconds < 12.5);
+  }
+
+  // MIDI file starts with a valid SMF header.
+  {
+    std::ifstream midi(folder / "MIDI" / "composition.mid", std::ios::binary);
+    char header[4] = {0, 0, 0, 0};
+    midi.read(header, 4);
+    CHECK(std::memcmp(header, "MThd", 4) == 0);
+  }
+
+  // Deterministic: same settings produce the same master size and peak.
+  const auto result2 = renderer.render(settings, dir.string());
+  CHECK(result2.ok);
+  std::printf("  deterministic peak: %.6f vs %.6f\n", result.peak, result2.peak);
+  CHECK(result2.midiNotes == result.midiNotes);
+  CHECK(std::fabs(result2.peak - result.peak) < 1.0e-6f);
+
+  // Variations.
+  settings.variations = 2;
+  const auto withVariations = renderer.render(settings, dir.string());
+  CHECK(withVariations.ok);
+  CHECK(fs::exists(fs::path(withVariations.folder) / "VARIATIONS" / "var_02.wav"));
+
+  fs::remove_all(dir, ec);
+}
+
 void testWavWriter() {  std::printf("wav writer\n");
   const fs::path dir = fs::temp_directory_path() / "acna_plaits_tests";
   std::error_code ec;
@@ -788,6 +871,7 @@ void testWavWriter() {  std::printf("wav writer\n");
 }  // namespace
 
 int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("ACNA PLAITBOX DSP tests\n");
   std::printf("=======================\n");
 
@@ -804,6 +888,7 @@ int main() {
   testGenerator();
   testEvolutionAndMemory();
   testChronicle();
+  testOfflineExport();
   testWavWriter();
 
   std::printf("-----------------------\n");

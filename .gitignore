@@ -27,3 +27,6 @@ Thumbs.db
 
 # Chronicle captures
 /captures/
+
+# Offline exports
+/Exports/

@@ -1,7 +1,9 @@
 #include "PluginProcessor.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <mutex>
 
 #include "PluginEditor.h"
@@ -51,7 +53,6 @@ AcnaPlaitboxAudioProcessor::AcnaPlaitboxAudioProcessor()
   }
 
   randomRng_.seed(static_cast<uint32_t>(juce::Time::getMillisecondCounter()));
-
   applyDefaultVoiceSetup();
 
   // Default is modest headroom: a dense 16-voice Plaits ensemble can exceed
@@ -62,9 +63,26 @@ AcnaPlaitboxAudioProcessor::AcnaPlaitboxAudioProcessor()
 
   limiter_.setThreshold(0.95f);
   limiter_.setRelease(80.0f);
+
+  // Export destination.
+  juce::File exportDir =
+      juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+          .getChildFile("ACNA PLAITBOX")
+          .getChildFile("Exports");
+  if (const char* overrideDir = std::getenv("ACNA_EXPORT_DIR")) {
+    if (std::strlen(overrideDir) > 0) {
+      exportDir = juce::File(juce::String::fromUTF8(overrideDir));
+    }
+  }
+  exportDir.createDirectory();
+  exportDirectory_ = exportDir.getFullPathName().toStdString();
 }
 
 AcnaPlaitboxAudioProcessor::~AcnaPlaitboxAudioProcessor() {
+  exportCancel_.store(true, std::memory_order_relaxed);
+  if (exportThread_.joinable()) {
+    exportThread_.join();
+  }
   chronicle_.shutdown();
 }
 
@@ -647,6 +665,119 @@ void AcnaPlaitboxAudioProcessor::deleteCapture(const acna::CaptureInfo& info) {
 
 void AcnaPlaitboxAudioProcessor::revealCaptureFolder() const {
   const juce::File folder(juce::String(chronicle_.directory()));
+  if (folder.isDirectory()) {
+    folder.revealToUser();
+  } else {
+    folder.getParentDirectory().revealToUser();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Export
+// ---------------------------------------------------------------------------
+
+void AcnaPlaitboxAudioProcessor::startExport(int bars, bool stems, bool midi,
+                                             bool loops, bool float32,
+                                             int variations) {
+  if (exportRunning_.load(std::memory_order_relaxed)) {
+    return;
+  }
+  if (exportThread_.joinable()) {
+    exportThread_.join();
+  }
+
+  acna::ExportSettings settings;
+  settings.bars = juce::jlimit(1, 512, bars);
+  settings.bpm = std::max(20.0, generator_.tempo());
+  settings.sampleRate = currentSampleRate_;
+  settings.stems = stems;
+  settings.midi = midi;
+  settings.loops = loops;
+  settings.float32 = float32;
+  settings.variations = juce::jlimit(1, 8, variations);
+  settings.seed = generator_.seed();
+  settings.intent = buildIntentFromParameters();
+  settings.arcMinutes = generator_.arcMinutes();
+  settings.structure = generator_.structureAmount();
+  settings.memory = generator_.memoryAmount();
+  settings.masterGainDb = [this] {
+    if (auto* value = parameters_.getRawParameterValue("masterGain")) {
+      return static_cast<double>(value->load(std::memory_order_relaxed));
+    }
+    return -6.0;
+  }();
+
+  settings.voices.reserve(acna::kMaxVoices);
+  for (int i = 0; i < acna::kMaxVoices; ++i) {
+    settings.voices.push_back(voiceConfig(i));
+  }
+  settings.pluginState = serialiseState();
+
+  const std::string directory = exportDirectory_;
+  {
+    std::lock_guard<std::mutex> lock(exportStateMutex_);
+    exportState_ = ExportState{};
+    exportState_.running = true;
+  }
+  exportProgress_.store(0.0f, std::memory_order_relaxed);
+  exportCancel_.store(false, std::memory_order_relaxed);
+  exportRunning_.store(true, std::memory_order_relaxed);
+
+  exportThread_ = std::thread([this, settings, directory] {
+    acna::OfflineRenderer renderer;
+    const auto result = renderer.render(
+        settings, directory,
+        [this](float progress) {
+          exportProgress_.store(progress, std::memory_order_relaxed);
+        },
+        [this] { return exportCancel_.load(std::memory_order_relaxed); });
+
+    std::lock_guard<std::mutex> lock(exportStateMutex_);
+    exportState_.running = false;
+    exportState_.finished = true;
+    exportState_.ok = result.ok;
+    exportState_.cancelled = result.cancelled;
+    exportState_.folder = result.folder;
+    exportState_.error = result.error;
+    exportState_.midiNotes = result.midiNotes;
+    exportState_.seconds = result.seconds;
+    exportState_.sections = result.sections;
+    exportRunning_.store(false, std::memory_order_relaxed);
+    exportProgress_.store(1.0f, std::memory_order_relaxed);
+  });
+}
+
+void AcnaPlaitboxAudioProcessor::cancelExport() {
+  exportCancel_.store(true, std::memory_order_relaxed);
+}
+
+AcnaPlaitboxAudioProcessor::ExportState AcnaPlaitboxAudioProcessor::exportState() const {
+  std::lock_guard<std::mutex> lock(exportStateMutex_);
+  ExportState state = exportState_;
+  state.running = exportRunning_.load(std::memory_order_relaxed);
+  state.progress = exportProgress_.load(std::memory_order_relaxed);
+  return state;
+}
+
+std::vector<std::string> AcnaPlaitboxAudioProcessor::exportFolders() const {
+  std::vector<std::string> folders;
+  std::error_code ec;
+  const std::filesystem::path dir(exportDirectory_);
+  if (!std::filesystem::exists(dir, ec)) {
+    return folders;
+  }
+  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+    if (entry.is_directory() &&
+        std::filesystem::exists(entry.path() / "manifest.json", ec)) {
+      folders.push_back(entry.path().filename().string());
+    }
+  }
+  std::sort(folders.begin(), folders.end(), std::greater<std::string>());
+  return folders;
+}
+
+void AcnaPlaitboxAudioProcessor::revealExportsFolder() const {
+  const juce::File folder{juce::String(exportDirectory_)};
   if (folder.isDirectory()) {
     folder.revealToUser();
   } else {

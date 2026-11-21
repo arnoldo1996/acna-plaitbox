@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 
 #include "Core/SpscQueue.h"
 #include "Core/Types.h"
@@ -62,6 +63,17 @@ class GenerativeEngine {
   int motifId(int voice) const;
   int motifGeneration(int voice) const;
   bool motifReprise(int voice) const;
+
+  // Offline export taps every note the generator emits. The callback runs on
+  // the rendering thread, so keep it cheap; it is not used during live audio.
+  struct NoteRecord {
+    int voice = 0;
+    int note = 60;
+    float velocity = 0.8f;
+    double startBeats = 0.0;
+    double durationBeats = 1.0;
+  };
+  void setNoteCallback(std::function<void(const NoteRecord&)> callback);
 
   // Audio-thread API.
   void setTempo(double bpm);
@@ -154,6 +166,7 @@ class GenerativeEngine {
   int harmonicRoot_ = 0;
   uint32_t activeSeed_ = 0x5eed1234u;
   bool wasRunning_ = false;
+  std::function<void(const NoteRecord&)> noteCallback_;
 
   // ---- evolution / structure -------------------------------------------
   std::atomic<double> arcMinutes_{60.0};

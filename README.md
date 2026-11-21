@@ -3,13 +3,14 @@
 **Autonomous generative music workstation — 16-voice Plaits-based synthesis engine.**
 
 This repository contains the C++ engine, the autonomous generation system with long-form evolution and
-musical memory, the Chronicle capture subsystem, the JUCE standalone application and VST3 instrument,
-and the offline verification tooling described in the ACNA PLAITBOX technical specification.
+musical memory, the Chronicle capture subsystem, the offline composition/export pipeline, the JUCE
+standalone application and VST3 instrument, and the verification tooling described in the ACNA
+PLAITBOX technical specification.
 
-Current state: **M4 complete.** The instrument composes over hours, remembers its material, and now
-captures itself: a disk-backed rolling buffer, continuous recording with crash recovery, moment
-bookmarks, and frozen development branches that restore the exact musical state. It runs in a
-console-style standalone application and VST3 instrument, passing pluginval at strictness 10.
+Current state: **M5 complete.** The instrument composes over hours, remembers its material, captures
+itself, and now renders finished work: a deterministic offline bounce with master, per-voice stems,
+MIDI, loops and seed variations, packaged with a manifest and a restorable session snapshot. It runs in
+a console-style standalone application and VST3 instrument, passing pluginval at strictness 10.
 
 ![ACNA PLAITBOX console](docs/editor-m3.png)
 
@@ -29,23 +30,20 @@ console-style standalone application and VST3 instrument, passing pluginval at s
 | Evolution controller (arc, sections, autonomous transitions) | Done |
 | Musical memory (motif lineage, generations, reprise) | Done |
 | Randomisation (per voice, whole ensemble + new material seed) | Done |
-| **M4: disk-backed rolling capture buffer (30 s – 30 min)** | **Done** |
-| **M4: moment capture with audio + restorable state** | **Done** |
-| **M4: continuous recording with crash recovery** | **Done** |
-| **M4: development branches (freeze/restore the session)** | **Done** |
-| **M4: automatic moment detection (energy surges)** | **Done** |
+| Chronicle: rolling buffer, moments, branches, crash recovery | Done |
+| **M5: deterministic offline render (faster than realtime)** | **Done** |
+| **M5: master + per-voice stems + loop + seed variations** | **Done** |
+| **M5: Standard MIDI File export (one track per voice)** | **Done** |
+| **M5: export package with manifest + restorable session** | **Done** |
+| **M5: Compose page with export settings, list and section timeline** | **Done** |
 | Console UI: navigation, visualiser, 16-voice surface, inspector | Done |
-| **Capture page: settings, actions, capture list** | **Done** |
 | Host automation for every generation parameter | Done |
 | JUCE 9 standalone application + VST3 instrument | Done |
 | Plugin state save/restore (voices, generator seed, intent) | Done |
-| `acna_generate` — offline render of the generative engine | Done |
-| `acna_render_models` — per-model audio verification | Done |
-| `acna_bench` — 16-voice realtime factor / CPU measurement | Done |
-| `acna_soak` — long-duration stability / memory-growth test | Done |
-| `acna_dsp_tests` — headless engine, generator and capture tests | Done |
-| `acna_plugin_smoke` — headless processor, generation, capture and state | Done |
-| Composition, arrangement, export | Planned (M5) |
+| `acna_generate`, `acna_render_models`, `acna_bench`, `acna_soak` | Done |
+| `acna_dsp_tests` — engine, generator, memory, capture and export tests | Done |
+| `acna_plugin_smoke` — processor, generation, capture, export and state | Done |
+| Arrangement editing, flac/mp3, project archive | Planned (M6) |
 
 ---
 
@@ -66,7 +64,7 @@ build\AcnaPlaitbox_artefacts\Release\Standalone\ACNA PLAITBOX.exe
 build\AcnaPlaitbox_artefacts\Release\VST3\ACNA PLAITBOX.vst3
 ```
 
-For a DSP-only build (no JUCE download, useful on CI or a headless box):
+DSP-only build (no JUCE download, useful on CI or a headless box):
 
 ```powershell
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DACNA_BUILD_PLUGIN=OFF
@@ -75,28 +73,48 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DACNA_BUILD_PLUGIN=OFF
 Tests and offline tools:
 
 ```powershell
-# Engine, generator, capture + soak + headless plugin tests
 ctest --test-dir build -C Release --output-on-failure
-
-# Render the generative engine offline (wav, seconds, bpm, seed)
 build\Release\acna_generate.exe renders\generative_demo.wav 90 96 305419896
-
-# Verify every synthesis model and render WAVs to ./renders
 build\Release\acna_render_models.exe renders 4
-
-# Measure the 16-voice engine (60 seconds of audio)
 build\Release\acna_bench.exe 60
-
-# Long-duration stability run (default: one hour of audio; 86400 for 24 h)
 build\Release\acna_soak.exe --seconds 3600
 ```
 
-macOS / Linux use the same commands with the default generator
-(`cmake -S . -B build && cmake --build build -j`). Plugin formats are selected in `CMakeLists.txt`
-(`FORMATS VST3 Standalone`); add `AU` for macOS builds.
+> Automation hooks: `ACNA_AUTOPLAY=1` starts the transport, `ACNA_TAB=n` opens a tab,
+> `ACNA_CAPTURE_DIR` / `ACNA_EXPORT_DIR` relocate output, `ACNA_EXPORT_ON_START=<bars>` renders on
+> launch. Normal launches start stopped.
 
-> Automation hooks: `ACNA_AUTOPLAY=1` starts the transport on launch, `ACNA_TAB=n` opens a given tab,
-> `ACNA_CAPTURE_DIR=<path>` overrides the capture folder. Normal launches start stopped.
+---
+
+## Compose and export (M5)
+
+![Compose page](docs/editor-m5.png)
+
+`RENDER COMPOSITION` bounces the current session offline on a background thread — faster than realtime,
+with progress and cancellation. The result is a folder:
+
+```
+Documents/ACNA PLAITBOX/Exports/PLAITBOX_20261121_222146/
+    MASTER/composition.wav      full mix at the session master gain
+    STEMS/voice_01.wav …        per-voice stems (post level/pan, pre-master)
+    MIDI/composition.mid        generated notes, one track per voice, 960 ppq
+    LOOPS/loop_8bars.wav        loop excerpt for further work
+    VARIATIONS/var_02.wav …     same settings, different seeds
+    PROJECT/session.state       restorable snapshot of the session
+    manifest.json               settings, sections, peak, note count
+    README.txt                  pack layout
+```
+
+**Composition structure.** The render records the evolution controller's section timeline (Emergence,
+Development, Climax, Drift, Return) and shows it under the export list, so a bounce documents the
+shape it actually took.
+
+**Determinism.** Given the same voices, intent, seed, tempo and settings, a render is sample-identical
+within the same build — including the Plaits noise RNG, which is seeded per pass. This makes A/B
+comparisons and seed variations meaningful.
+
+**Options.** Bars (8–128), variations (1/2/4), WAV 32-bit float or 16-bit, stems, MIDI and loop on/off.
+Exports are listed in the Compose page with one-click access to the folder.
 
 ---
 
@@ -104,96 +122,36 @@ macOS / Linux use the same commands with the default generator
 
 ![Chronicle capture page](docs/editor-m4.png)
 
-Chronicle runs continuously in the background. The audio thread only copies into a lock-free ring; a
-writer thread owns all file I/O.
-
-**Rolling buffer.** A fixed-size circular file holds the last 30 s / 1 min / 5 min / 15 min / 30 min of
-master output at the device sample rate. It survives as long as the app runs and never grows in RAM.
-
-**Moment capture.** `CAPTURE MOMENT` (or `C`) writes the last N seconds (15 s – 2 min) to a WAV in
-`Documents/ACNA PLAITBOX/Captures`, together with a `.meta` sidecar (name, kind, length, bar, seed,
-timestamp) and a `.state` file containing the complete plugin state: every voice, the generator seed,
-intent, section, and the M2/M3 parameters. The living session is never interrupted.
-
-**Continuous recording.** `RECORD` streams to a `.part.wav`, refreshing the WAV header every few
-seconds. If the app or machine dies, the next launch finalises the file and lists it as
-`Recovered recording`. Clean stops produce a normal `Continuous recording` entry.
-
-**Development branches.** `DEVELOP BRANCH` (or `B`) captures audio + state as a branch. `LOAD` restores
-that state and stops the transport, giving you the frozen moment to develop while the original session
-remains exactly where it was: reopen the living session state (or keep playing) and the generator
-continues from its own trajectory.
-
-**Automatic moments.** `AUTO MOMENTS` watches for energy surges (fast RMS against a slow average, with a
-25 s cooldown) and bookmarks them. It is deliberately conservative: density and loudness alone rarely
-make a moment interesting, so the threshold is high and the cooldown long.
-
-**Files.**
-
-```
-Documents/ACNA PLAITBOX/Captures/
-    rolling.raw                 circular capture buffer (transient)
-    moment_20261121_180208.wav
-    moment_20261121_180208.meta
-    moment_20261121_180208.state
-    branch_..., continuous_..., auto_..., recovered_...
-```
-
-`LOAD` on a row restores its state. `REVEAL` opens the folder. `DELETE` removes the audio, metadata
-and state together.
+* **Rolling buffer** — disk-backed circular capture of the master, 30 s to 30 min, fixed RAM.
+* **Moment capture** (`C`) — last N seconds as WAV + `.meta` + `.state`.
+* **Continuous recording** — streams a `.part.wav`; an interrupted session is recovered on next
+  launch.
+* **Development branches** (`B`) — freeze audio + state and restore it later without touching the
+  living session.
+* **Auto moments** — conservative energy-surge detection.
 
 ---
 
 ## The generative engine
 
-The generator is a separate layer that knows nothing about Plaits. It pushes timestamped note events
-into the voice queues; the voices execute them **at the exact sample** inside the audio block.
-
-### Musical intent (FR-03 level 1)
-
 | Control | Effect |
 | --- | --- |
-| Key / Scale | Root note and one of 10 scales (major, modes, harmonic minor, pentatonics, whole tone) |
-| Density | Event frequency: Euclidean pulses for bass/percussion, rest probability for melody |
-| Energy | Velocity, accents and register |
-| Complexity | Melodic subdivision (8ths vs 16ths) and ornamentation |
-| Evolution | Mutation rate of motifs and rhythms per pattern cycle |
-| Stability | Pulls mutated motifs back toward their original shape |
-| Harmonic Drift | How often the harmonic root moves around the scale |
-| Swing | Delays off-beat steps |
-| Tempo | 40–220 BPM standalone; host tempo takes over in a DAW |
+| Key / Scale | Root and one of 10 scales |
+| Density / Energy / Complexity | Event frequency, velocity/register, subdivision and ornament |
+| Evolution / Stability | Mutation rate, and pull-back towards the original motif |
+| Harmonic Drift / Swing | Root movement, off-beat delay |
+| Arc / Structure / Memory | Long-form length, section behaviour, motif reprise |
 
-### Pattern and event layers (FR-03 levels 3–4)
+Voices have independent pattern lengths (16, 12, 11, 15, 24, 28, 32, 64 steps), Euclidean layers,
+motif lineage with generations, and role-appropriate material (drone, texture, bass, chord, melody,
+lead, percussion, experimental). All events are sample-accurate.
 
-* Roles: drone, texture, bass, chord, melody, lead, percussion, experimental.
-* Euclidean layers over 16 steps for bass and percussion.
-* Polymeter: independent pattern lengths (16, 12, 11, 15, 24, 28, 32, 64 steps) per voice.
-* Sample-accurate events: the voice renders segments between timestamped events.
-* Deterministic recall: everything derives from the session seed.
-
-### Long-form evolution (M3)
-
-* Arc: a 5–240 minute cycle that opens quiet, builds through the middle, and settles.
-* Sections: Emergence, Development, Climax, Drift and Return, walked autonomously. Structure controls
-  section length and transition bias; section state drives density and energy multipliers.
-
-### Musical memory (M3)
-
-* Motif identity with generations: `MOTIF 017 · GEN 3`.
-* Six-entry lineage per voice with parent links; Memory recalls older motifs as reprises.
-* Bounded, deterministic, shown in the inspector.
-
-### Randomisation
-
-* `RANDOMISE VOICE` re-rolls sound parameters within musical limits, keeping model and role.
-* `RANDOM` randomises the ensemble and rolls a new material seed.
-
-### Console and shortcuts
+### Keyboard
 
 | Key | Action |
 | --- | --- |
-| `1` … `6` | Switch page (Generate, Capture, Compose, Arrange, Mix, Export) |
-| `Space` | Play / pause generation |
+| `1` … `6` | Pages: Generate, Capture, Compose, Arrange, Mix, Export |
+| `Space` | Play / pause |
 | `C` / `B` | Capture moment / develop branch |
 | `S` / `R` | New seed / randomise all |
 
@@ -202,48 +160,35 @@ into the voice queues; the voices execute them **at the exact sample** inside th
 ## Verified results (this machine, Release, MSVC 19.44, x64)
 
 ```
-16 voices, all models, continuous retriggering
-Realtime factor  : 11.7x
-One core usage   : 8.5 %
-
-Soak: 120 s audio, 100 events/s, parameter and model churn
-Realtime factor  : 14.1x
-Dropped events   : 0
-Memory growth    : 0.00 MB after warm-up
-Result           : PASS
-
-Generative render, 90 s at 96 BPM
-Notes emitted    : 1,982 across 16 voices
-Bars             : 36, section DRIFT
-Result           : OK
-
-Chronicle (headless)
-Rolling buffer   : 3.00 s buffered, 0 dropped blocks
-Moment capture   : 2.00 s WAV + state, restored byte-identically
-Continuous       : stopped and finalised
-Crash recovery   : interrupted .part.wav finalised on next scan
+16 voices, all models, continuous retriggering     11.7x realtime, 8.5% of one core
+Soak, 120 s, 100 events/s                          14.1x, 0 dropped, 0.00 MB growth
+Generative render, 90 s @ 96 BPM                   1,982 notes, 36 bars, section DRIFT
+Offline export, 4 bars + 2 tail bars               12.00 s master, 263 MIDI notes
+Export determinism (same seed, two passes)         identical peak (0.322133)
+Plugin smoke export, 2 bars                        8.0 s master, 118 notes, stems + manifest
+UI export, 16 bars                                 36.0 s, 957 notes
+Chronicle, headless                                3.00 s buffered, 2.00 s moment, recovery OK
 ```
 
-Plugin validation (pluginval 1.x, strictness 10, VST3, Windows x64): **SUCCESS** — cold/warm open,
-editor, editor automation, audio processing, state restore, background-thread state, parameter thread
-safety and parameter fuzzing.
+pluginval 1.x, strictness 10, VST3, Windows x64: **SUCCESS** (editor automation, state, background
+thread state, parameter fuzzing).
 
 ### Listen
 
-* `renders/generative_demo.wav` — 90 s of the autonomous engine with M3 structure
-* `renders/ensemble_demo.wav` — the fixed-pattern M0 demo for comparison
-* `renders/model_00…15_*.wav` — isolated model verification renders
+* `renders/generative_demo.wav` — 90 s of the autonomous engine
+* `renders/ensemble_demo.wav` — the fixed-pattern M0 demo
+* `Documents/ACNA PLAITBOX/Exports/…` — full export packages from the Compose page
 
 ---
 
-## Known M4 limits
+## Known M5 limits
 
-- Captures can be restored and revealed, but there is no in-app audio audition player yet (M5 export
-  workflow).
-- No MIDI/pattern extraction from a capture yet; the state file already contains everything needed.
-- Rolling capture stores uncompressed float audio; long windows cost disk, not RAM.
-- Automatic detection is a simple energy-surge heuristic; spectral/motif analysis arrives with M6.
-- Compose/Arrange/Mix/Export tabs remain placeholders (M5).
+- WAV only: AIFF/FLAC/MP3 and MusicXML are not implemented yet.
+- Stems are post-fader/pre-master and exclude the limiter, by design; there is no wet/dry split until
+  effects exist.
+- Arrangement is automatic (section timeline); manual scene editing and transition rules are M6.
+- No in-app audition player for exports or captures.
+- Project archives are folders with a manifest and session state, not a single `.acnap` ZIP yet.
 - Per-voice parameters are still not host-automatable; master and generation parameters are.
 
 ---
@@ -252,18 +197,19 @@ safety and parameter fuzzing.
 
 ```
 acna-plaitbox/
-├── CMakeLists.txt                Engine, generator, capture, tools, tests + JUCE targets
+├── CMakeLists.txt                Engine, generator, capture, export, tools, tests + JUCE targets
 ├── README.md
 ├── THIRD_PARTY_NOTICES.md
-├── docs/                         Console and capture screenshots
+├── docs/                         Console, capture and compose screenshots
 ├── Source/
 │   ├── Core/                     Types, model catalog, SPSC queue, seqlock, WAV writer
 │   ├── DSP/                      Plaits adapter, voices, mixer
 │   ├── Generation/               Scales, intent, Euclidean rhythms, evolution, memory
 │   ├── Capture/                  Chronicle rolling buffer, captures, recovery
+│   ├── Export/                   Offline renderer and Standard MIDI File writer
 │   └── Plugin/                   JUCE processor and console editor
 ├── Tools/                        generate, render_models, demo, bench, soak, plugin_smoke
-├── Tests/dsp_tests.cpp           Engine + generator + memory + capture tests
+├── Tests/dsp_tests.cpp           Engine, generator, memory, capture and export tests
 └── third_party/eurorack/         Plaits + stmlib (MIT), patches documented
 ```
 
@@ -271,37 +217,16 @@ acna-plaitbox/
 
 ## Architecture notes
 
-### 1. The Plaits engine clock is not quite 48 kHz
-
-`plaits/dsp/dsp.h` compiles for 48 kHz but derives pitch from the hardware I²S clock (47872.34 Hz).
-The adapter renders 12-sample control blocks and resamples with a 24-tap Kaiser-windowed sinc kernel.
-A4 = 440.00 Hz at every host rate.
-
-### 2. Audio is float end to end
-
-`Voice::RenderFloat` (added upstream, documented) removes the hardware's 16-bit quantisation; the
-plugin's safety limiter owns overshoot.
-
-### 3. Event timing is sample accurate
-
-`VoiceEvent` carries a sample offset; `VoiceInstance` sorts the block's events and renders DSP
-segments between them.
-
-### 4. Lock-free control/audio boundary
-
-SPSC queues for notes, seqlock snapshots for parameters, atomics for telemetry, and a ring buffer for
-capture. The audio thread never locks, allocates, touches disk or blocks.
-
-### 5. Capture is a separate subsystem
-
-Chronicle owns one writer thread, the circular file, the continuous stream and all metadata. It is
-JUCE-free and covered by the headless test suite, including crash recovery. The processor only hands
-it finished blocks and serialised state.
-
-### 6. The generator is independent of Plaits
-
-`GenerativeEngine` sees voices as roles and note sinks, so capture and composition can evolve without
-touching synthesis.
+1. **Engine clock** — Plaits uses a 47872.34 Hz reference; the adapter renders 12-sample control blocks
+   and resamples with a 24-tap windowed sinc. A4 = 440.00 Hz at every host rate.
+2. **Float audio** — `Voice::RenderFloat` removes the hardware's 16-bit path; the plugin limiter owns
+   overshoot.
+3. **Sample-accurate timing** — events carry sample offsets; voices render segments between them.
+4. **Lock-free boundary** — SPSC queues, seqlock parameter snapshots, atomics for telemetry.
+5. **Capture and export are separate subsystems** — both are JUCE-free, headless-testable, and never
+   run on the audio thread.
+6. **The generator is independent of Plaits** — synthesis backends can be swapped without touching
+   musical intelligence.
 
 ---
 
@@ -309,20 +234,20 @@ touching synthesis.
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
-| M0 | Portable DSP, adapter, float path, resampler, lock-free boundary, verification, soak | **Complete** |
-| M1 | JUCE standalone + VST3, editor, MIDI routing, plugin state, automation, pluginval | **Complete** |
-| M2 | Autonomous generator, Euclidean/pattern/motif engine, sample-accurate scheduler, console UI | **Complete** |
-| M3 | Evolution controller, sections, musical memory/lineage, randomisation | **Complete** |
-| M4 | Chronicle rolling buffer, moments, continuous capture, recovery, branches | **Complete** |
-| M5 | Composition, arrangement, MIDI/stem/audio export, sample packs, project archives | Next |
-| M6 | Optimisation, cross-platform, host compatibility, installers | Planned |
+| M0 | Portable DSP, float path, resampler, lock-free boundary, verification, soak | **Complete** |
+| M1 | JUCE standalone + VST3, editor, MIDI routing, state, automation, pluginval | **Complete** |
+| M2 | Autonomous generator, patterns, motifs, sample-accurate scheduler, console UI | **Complete** |
+| M3 | Evolution controller, sections, musical memory, randomisation | **Complete** |
+| M4 | Chronicle capture, moments, branches, crash recovery | **Complete** |
+| M5 | Offline composition, master/stems/MIDI/loops/variations, export packages | **Complete** |
+| M6 | Arrangement editing, more formats, `.acnap` archive, optimisation, installers | Next |
 
 ---
 
 ## Licensing
 
-**Plaits and stmlib** are MIT licensed by Emilie Gillet / Mutable Instruments. Notices are preserved
-in `third_party/eurorack`, modifications are documented in
+**Plaits and stmlib** are MIT licensed by Emilie Gillet / Mutable Instruments. Notices are preserved in
+`third_party/eurorack`, modifications are documented in
 `third_party/eurorack/ACNA_MODIFICATIONS.md`, and full attribution is in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 

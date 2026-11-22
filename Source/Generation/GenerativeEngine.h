@@ -75,6 +75,23 @@ class GenerativeEngine {
   };
   void setNoteCallback(std::function<void(const NoteRecord&)> callback);
 
+  // ---- M6: arrangement --------------------------------------------------
+  // A fixed scene sequence that overrides the autonomous section walk.
+  struct Scene {
+    int section = 1;  // 0 emergence .. 4 return
+    int bars = 8;
+  };
+
+  bool setArrangement(const std::vector<Scene>& scenes, bool enabled, bool loop);
+  bool arrangementEnabled() const;
+  int sceneIndex() const {
+    return sceneIndexOut_.load(std::memory_order_relaxed);
+  }
+  int sceneBars() const { return sceneBarsOut_.load(std::memory_order_relaxed); }
+  int sceneCount() const {
+    return sceneCountOut_.load(std::memory_order_relaxed);
+  }
+
   // Audio-thread API.
   void setTempo(double bpm);
   void render(VoiceManager& voices, int numSamples);
@@ -119,6 +136,14 @@ class GenerativeEngine {
     StoredMotif memory[6];
     int memoryCount = 0;
     int memoryWrite = 0;
+  };
+
+  struct ArrangementSnapshot {
+    static constexpr int kMaxScenes = 32;
+    int count = 0;
+    Scene scenes[kMaxScenes];
+    bool enabled = false;
+    bool loop = true;
   };
 
   static int clampIndex(int index);
@@ -167,6 +192,17 @@ class GenerativeEngine {
   uint32_t activeSeed_ = 0x5eed1234u;
   bool wasRunning_ = false;
   std::function<void(const NoteRecord&)> noteCallback_;
+
+  // ---- arrangement ------------------------------------------------------
+  SpscQueue<ArrangementSnapshot, 4> arrangementQueue_;
+  ArrangementSnapshot arrangement_{};
+  int sceneIndex_ = 0;
+  int barsIntoScene_ = 0;
+  std::atomic<int> sceneIndexOut_{0};
+  std::atomic<int> sceneBarsOut_{0};
+  std::atomic<int> sceneCountOut_{0};
+  std::atomic<bool> arrangementEnabled_{false};
+  void applyArrangementScene();
 
   // ---- evolution / structure -------------------------------------------
   std::atomic<double> arcMinutes_{60.0};

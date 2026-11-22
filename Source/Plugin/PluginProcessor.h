@@ -119,7 +119,7 @@ class AcnaPlaitboxAudioProcessor : public juce::AudioProcessor {
     std::vector<acna::SectionSpan> sections;
   };
 
-  void startExport(int bars, bool stems, bool midi, bool loops, bool float32,
+  void startExport(int bars, bool stems, bool midi, bool loops, int format,
                    int variations);
   void cancelExport();
   bool exportRunning() const { return exportRunning_.load(std::memory_order_relaxed); }
@@ -129,6 +129,18 @@ class AcnaPlaitboxAudioProcessor : public juce::AudioProcessor {
   ExportState exportState() const;
   std::vector<std::string> exportFolders() const;
   void revealExportsFolder() const;
+
+  // ---- arrangement (M6) -------------------------------------------------
+  std::vector<acna::GenerativeEngine::Scene> arrangement() const;
+  bool arrangementEnabled() const { return arrangementEnabledSetting_; }
+  bool arrangementLoop() const { return arrangementLoopSetting_; }
+  void setArrangement(const std::vector<acna::GenerativeEngine::Scene>& scenes,
+                      bool enabled, bool loop);
+  void syncArrangement();
+
+  // ---- project archive (.acnap) -----------------------------------------
+  bool saveProject(const std::string& path);
+  bool loadProject(const std::string& path);
 
   void panic();
   float outputPeak() const { return outputPeak_.load(std::memory_order_relaxed); }
@@ -165,6 +177,12 @@ class AcnaPlaitboxAudioProcessor : public juce::AudioProcessor {
   std::atomic<float> exportProgress_{0.0f};
   mutable std::mutex exportStateMutex_;
   ExportState exportState_;
+
+  mutable std::mutex arrangementMutex_;
+  std::vector<acna::GenerativeEngine::Scene> arrangementScenes_;
+  bool arrangementEnabledSetting_ = false;
+  bool arrangementLoopSetting_ = true;
+  std::atomic<bool> arrangementDirty_{false};
 
   std::atomic<bool> standaloneTransport_{false};
   acna::MusicalIntent lastSentIntent_{};

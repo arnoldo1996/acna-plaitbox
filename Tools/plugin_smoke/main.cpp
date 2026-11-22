@@ -287,7 +287,7 @@ int main() {
     AcnaPlaitboxAudioProcessor exporter;
     exporter.setPlayConfigDetails(0, 2, kRate, kBlock);
     exporter.prepareToPlay(kRate, kBlock);
-    exporter.startExport(2, true, true, true, true, 1);
+    exporter.startExport(2, true, true, true, 0, 1);
 
     int guard = 0;
     while (exporter.exportRunning() && guard++ < 3000) {

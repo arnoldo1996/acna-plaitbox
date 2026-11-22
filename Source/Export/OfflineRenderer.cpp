@@ -9,6 +9,7 @@
 #include <fstream>
 #include <memory>
 
+#include "Core/AiffWriter.h"
 #include "Core/WavWriter.h"
 #include "DSP/VoiceManager.h"
 #include "Export/MidiWriter.h"
@@ -21,6 +22,38 @@ namespace acna {
 namespace {
 
 constexpr int kBlock = 256;
+
+// Writes the same samples through either the WAV or AIFF writer.
+class OutputWriter {
+ public:
+  bool open(const std::string& path, int sampleRate, int channels,
+            ExportFileFormat format) {
+    if (format == ExportFileFormat::AiffInt16) {
+      aiff = std::make_unique<AiffWriter>();
+      return aiff->open(path, sampleRate, channels);
+    }
+    wav = std::make_unique<WavWriter>();
+    return wav->open(path, sampleRate, channels,
+                     format == ExportFileFormat::WavFloat32
+                         ? WavWriter::Format::Float32
+                         : WavWriter::Format::Int16);
+  }
+  void write(const float* data, int frames) {
+    if (wav) {
+      wav->write(data, frames);
+    } else if (aiff) {
+      aiff->write(data, frames);
+    }
+  }
+  void close() {
+    if (wav) wav->close();
+    if (aiff) aiff->close();
+  }
+
+ private:
+  std::unique_ptr<WavWriter> wav;
+  std::unique_ptr<AiffWriter> aiff;
+};
 constexpr int kTailBars = 2;
 
 float panGain(float pan, bool right) {
@@ -52,10 +85,14 @@ std::string jsonEscape(const std::string& value) {
   return out;
 }
 
-std::string voiceFileName(int voice) {
+std::string fileExtension(ExportFileFormat format) {
+  return format == ExportFileFormat::AiffInt16 ? ".aiff" : ".wav";
+}
+
+std::string voiceFileName(int voice, ExportFileFormat format) {
   char buffer[16];
-  std::snprintf(buffer, sizeof(buffer), "voice_%02d.wav", voice + 1);
-  return std::string(buffer);
+  std::snprintf(buffer, sizeof(buffer), "voice_%02d", voice + 1);
+  return std::string(buffer) + fileExtension(format);
 }
 
 }  // namespace
@@ -79,7 +116,8 @@ ExportResult OfflineRenderer::render(const ExportSettings& settings,
   fs::create_directories(folder / "VARIATIONS", ec);
 
   ExportResult main = renderPass(
-      settings, folder.string(), "MASTER/composition.wav", settings.stems,
+      settings, folder.string(),
+      "MASTER/composition" + fileExtension(settings.format), settings.stems,
       settings.midi, settings.loops, settings.seed,
       [&](float p) {
         if (progress) {
@@ -235,6 +273,19 @@ ExportResult OfflineRenderer::renderPass(const ExportSettings& settings,
   generator.setRunning(true);
   generator.setGenerating(true);
 
+  if (!settings.scenes.empty()) {
+    std::vector<GenerativeEngine::Scene> scenes;
+    scenes.reserve(settings.scenes.size());
+    for (const auto& scene : settings.scenes) {
+      GenerativeEngine::Scene converted;
+      converted.section = scene.section;
+      converted.bars = scene.bars;
+      scenes.push_back(converted);
+    }
+    generator.setArrangement(scenes, settings.arrangementEnabled,
+                             settings.arrangementLoop);
+  }
+
   // The Plaits DSP shares one global noise RNG (stmlib::Random). Seed it so an
   // offline render is reproducible within the same build: same settings, same
   // audio.
@@ -251,16 +302,14 @@ ExportResult OfflineRenderer::renderPass(const ExportSettings& settings,
     notes.push_back(note);
   });
 
-  const auto format = settings.float32 ? WavWriter::Format::Float32
-                                       : WavWriter::Format::Int16;
-
-  WavWriter master;
-  if (!master.open(masterPath.string(), static_cast<int>(sampleRate), 2, format)) {
+  OutputWriter master;
+  if (!master.open(masterPath.string(), static_cast<int>(sampleRate), 2,
+                   settings.format)) {
     result.error = "cannot create master file";
     return result;
   }
 
-  std::vector<std::unique_ptr<WavWriter>> stems;
+  std::vector<std::unique_ptr<OutputWriter>> stems;
   if (withStems) {
     const fs::path stemDir = fs::path(folder) / "STEMS";
     fs::create_directories(stemDir, ec);
@@ -270,9 +319,9 @@ ExportResult OfflineRenderer::renderPass(const ExportSettings& settings,
       if (!config.enabled) {
         continue;
       }
-      auto writer = std::make_unique<WavWriter>();
-      if (!writer->open((stemDir / voiceFileName(i)).string(),
-                        static_cast<int>(sampleRate), 2, format)) {
+      auto writer = std::make_unique<OutputWriter>();
+      if (!writer->open((stemDir / voiceFileName(i, settings.format)).string(),
+                        static_cast<int>(sampleRate), 2, settings.format)) {
         result.error = "cannot create stem file";
         master.close();
         return result;
@@ -281,17 +330,18 @@ ExportResult OfflineRenderer::renderPass(const ExportSettings& settings,
     }
   }
 
-  std::unique_ptr<WavWriter> loop;
+  std::unique_ptr<OutputWriter> loop;
   int loopFramesWritten = 0;
   const int loopFrames = std::max(1, settings.loopBars) * framesPerBar;
   if (withLoop) {
     const fs::path loopDir = fs::path(folder) / "LOOPS";
     fs::create_directories(loopDir, ec);
-    loop = std::make_unique<WavWriter>();
+    loop = std::make_unique<OutputWriter>();
     const std::string name =
-        "loop_" + std::to_string(std::max(1, settings.loopBars)) + "bars.wav";
+        "loop_" + std::to_string(std::max(1, settings.loopBars)) + "bars" +
+        fileExtension(settings.format);
     if (!loop->open((loopDir / name).string(), static_cast<int>(sampleRate), 2,
-                    format)) {
+                    settings.format)) {
       loop.reset();
     }
   }

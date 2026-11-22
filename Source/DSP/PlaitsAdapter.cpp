@@ -254,6 +254,29 @@ float PlaitsAdapter::internalAux(int64_t absoluteIndex) const {
   return ringAux_[static_cast<size_t>(absoluteIndex & kMask)];
 }
 
+void PlaitsAdapter::interpolateMain(int64_t index, float fraction, float* outValue) {
+  constexpr int kTaps = kResamplerTaps;
+  constexpr int kPhases = kResamplerPhases;
+  constexpr int kHalf = kTaps / 2;
+
+  const float phasePosition =
+      std::max(0.0f, std::min(1.0f, fraction)) * static_cast<float>(kPhases);
+  const int phase = std::min(kPhases, static_cast<int>(phasePosition));
+  const float phaseFraction = phasePosition - static_cast<float>(phase);
+  const int phaseNext = std::min(kPhases, phase + 1);
+
+  const float* a = &kernel_[static_cast<size_t>(phase) * kTaps];
+  const float* b = &kernel_[static_cast<size_t>(phaseNext) * kTaps];
+
+  const int64_t first = index - (kHalf - 1);
+  float sum = 0.0f;
+  for (int tap = 0; tap < kTaps; ++tap) {
+    const float coefficient = a[tap] + (b[tap] - a[tap]) * phaseFraction;
+    sum += coefficient * internalOut(first + tap);
+  }
+  *outValue = sum;
+}
+
 void PlaitsAdapter::render(float* out, float* aux, int numFrames) {
   if (out == nullptr || numFrames <= 0) {
     return;
@@ -269,13 +292,15 @@ void PlaitsAdapter::render(float* out, float* aux, int numFrames) {
     ensureInternalSample(index + kHalf);
 
     float sampleOut = 0.0f;
-    float sampleAux = 0.0f;
-    interpolate(index, fraction, &sampleOut, &sampleAux);
-
-    out[i] = sampleOut;
     if (aux != nullptr) {
+      float sampleAux = 0.0f;
+      interpolate(index, fraction, &sampleOut, &sampleAux);
       aux[i] = sampleAux;
+    } else {
+      // Voices with no aux send skip the second kernel pass entirely.
+      interpolateMain(index, fraction, &sampleOut);
     }
+    out[i] = sampleOut;
 
     sourcePosition_ += sourceIncrement_;
   }

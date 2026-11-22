@@ -13,6 +13,13 @@ namespace acna {
 // Offline composition render (M5). Renders a deterministic piece from the
 // current session settings, then writes a master, per-voice stems, MIDI, a loop
 // and optional seed variations, plus a manifest and session snapshot.
+enum class ExportFileFormat { WavFloat32, WavInt16, AiffInt16 };
+
+struct ArrangementSceneSetting {
+  int section = 1;
+  int bars = 8;
+};
+
 struct ExportSettings {
   int bars = 32;
   double bpm = 120.0;
@@ -22,7 +29,7 @@ struct ExportSettings {
   bool stems = true;
   bool midi = true;
   bool loops = true;
-  bool float32 = true;
+  ExportFileFormat format = ExportFileFormat::WavFloat32;
   int loopBars = 8;
   int variations = 1;
 
@@ -33,6 +40,11 @@ struct ExportSettings {
   float memory = 0.25f;
   uint32_t seed = 0;
   std::vector<uint8_t> pluginState;  // optional snapshot copied to PROJECT/
+
+  // M6: optional manual arrangement; overrides the autonomous section walk.
+  std::vector<ArrangementSceneSetting> scenes;
+  bool arrangementEnabled = false;
+  bool arrangementLoop = true;
 };
 
 struct SectionSpan {

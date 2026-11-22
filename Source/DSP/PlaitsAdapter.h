@@ -89,6 +89,7 @@ class PlaitsAdapter {
   // Band-limited resampling from the engine clock to the host rate.
   void buildResampler();
   void interpolate(int64_t index, float fraction, float* outValue, float* auxValue);
+  void interpolateMain(int64_t index, float fraction, float* outValue);
 
   // Upstream types are held by pointer because their definitions are kept out
   // of this header. The allocator is declared first so that the voice (which

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(AcnaPlaitbox
-        VERSION 0.1.0
+        VERSION 0.6.0
         DESCRIPTION "ACNA PLAITBOX - autonomous generative music workstation"
         LANGUAGES C CXX)
 
@@ -83,9 +83,12 @@ endif()
 # ---------------------------------------------------------------------------
 
 add_library(acna_core STATIC
+  Source/Core/AiffWriter.cpp
   Source/Core/ModelCatalog.cpp
+  Source/Core/ZipWriter.cpp
   Source/Capture/Chronicle.cpp
   Source/Export/MidiWriter.cpp
+  Source/Export/ProjectArchive.cpp
   Source/Export/OfflineRenderer.cpp
   Source/Generation/Musical.cpp
   Source/Generation/GenerativeEngine.cpp
@@ -186,6 +189,28 @@ if(ACNA_BUILD_PLUGIN)
   endif()
   target_include_directories(AcnaPlaitbox PRIVATE Source)
   set_target_properties(AcnaPlaitbox PROPERTIES FOLDER "App")
+
+  # Release packaging: bundles the standalone and VST3 into a versioned ZIP.
+  add_custom_target(acna_package
+    COMMAND ${CMAKE_COMMAND} -E rm -rf "${CMAKE_BINARY_DIR}/package"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/package/standalone"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/package/vst3"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_BINARY_DIR}/AcnaPlaitbox_artefacts/$<CONFIG>/Standalone"
+            "${CMAKE_BINARY_DIR}/package/standalone"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_BINARY_DIR}/AcnaPlaitbox_artefacts/$<CONFIG>/VST3"
+            "${CMAKE_BINARY_DIR}/package/vst3"
+    COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_SOURCE_DIR}/README.md"
+            "${CMAKE_BINARY_DIR}/package/README.md"
+    COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
+            "${CMAKE_BINARY_DIR}/package/THIRD_PARTY_NOTICES.md"
+    COMMAND ${CMAKE_COMMAND} -E tar "cf"
+            "${CMAKE_BINARY_DIR}/ACNA-PLAITBOX-${PROJECT_VERSION}-$<CONFIG>.zip"
+            --format=zip -- package
+    WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
+    DEPENDS AcnaPlaitbox_Standalone AcnaPlaitbox_VST3
+    COMMENT "Packaging ACNA PLAITBOX ${PROJECT_VERSION}")
 
   # Headless verification of the plugin glue: instantiate the processor, render
   # MIDI, and round-trip the state without opening a window.

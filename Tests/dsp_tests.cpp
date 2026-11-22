@@ -19,6 +19,7 @@
 #include "Core/SpscQueue.h"
 #include "Capture/Chronicle.h"
 #include "Export/OfflineRenderer.h"
+#include "Export/ProjectArchive.h"
 #include "Core/Types.h"
 #include "Generation/GenerativeEngine.h"
 #include "Generation/Musical.h"
@@ -826,6 +827,28 @@ void testOfflineExport() {
   CHECK(result2.midiNotes == result.midiNotes);
   CHECK(std::fabs(result2.peak - result.peak) < 1.0e-6f);
 
+  // AIFF export.
+  {
+    acna::ExportSettings aiff = settings;
+    aiff.bars = 2;
+    aiff.format = acna::ExportFileFormat::AiffInt16;
+    aiff.stems = false;
+    aiff.midi = false;
+    aiff.loops = false;
+    aiff.variations = 1;
+    const auto aiffResult = renderer.render(aiff, dir.string());
+    CHECK(aiffResult.ok);
+    const fs::path aiffMaster =
+        fs::path(aiffResult.folder) / "MASTER" / "composition.aiff";
+    CHECK(fs::exists(aiffMaster));
+    if (fs::exists(aiffMaster)) {
+      std::ifstream file(aiffMaster, std::ios::binary);
+      char header[4] = {0, 0, 0, 0};
+      file.read(header, 4);
+      CHECK(std::memcmp(header, "FORM", 4) == 0);
+    }
+  }
+
   // Variations.
   settings.variations = 2;
   const auto withVariations = renderer.render(settings, dir.string());
@@ -833,6 +856,98 @@ void testOfflineExport() {
   CHECK(fs::exists(fs::path(withVariations.folder) / "VARIATIONS" / "var_02.wav"));
 
   fs::remove_all(dir, ec);
+}
+
+void testArrangement() {
+  std::printf("arrangement scenes\n");
+  constexpr int kBlock = 256;
+  constexpr double kRate = 48000.0;
+
+  acna::VoiceManager voices;
+  voices.prepare(kRate);
+  for (int i = 0; i < voices.numVoices(); ++i) {
+    acna::VoiceConfig config = voices.voice(i).config();
+    config.model = i % acna::kModelCount;
+    config.role = i < 2 ? acna::VoiceRole::Drone : acna::VoiceRole::Melody;
+    voices.voice(i).setConfig(config);
+  }
+
+  acna::GenerativeEngine generator;
+  generator.prepare(kRate);
+  generator.setSeed(0x2222aaaa);
+  generator.setTempo(160.0);
+  acna::MusicalIntent intent;
+  intent.density = 0.6f;
+  intent.energy = 0.6f;
+  generator.setIntent(intent);
+
+  std::vector<acna::GenerativeEngine::Scene> scenes = {{0, 4}, {2, 4}};
+  CHECK(generator.setArrangement(scenes, true, false));
+  generator.setRunning(true);
+
+  std::vector<float> buffer(static_cast<size_t>(kBlock) * 2, 0.0f);
+  int lastBar = -1;
+  std::vector<int> sectionByBar;
+  int maxScene = 0;
+
+  const int totalBlocks = static_cast<int>(9.0 * kRate / kBlock);
+  for (int block = 0; block < totalBlocks; ++block) {
+    generator.render(voices, kBlock);
+    voices.render(buffer.data(), kBlock, 2);
+    const int bar = generator.currentBar();
+    if (bar != lastBar) {
+      lastBar = bar;
+      sectionByBar.push_back(generator.structure().index);
+      maxScene = std::max(maxScene, generator.sceneIndex());
+    }
+  }
+
+  std::printf("  bars: %zu, first section: %d, max scene: %d\n",
+              sectionByBar.size(),
+              sectionByBar.empty() ? -1 : sectionByBar.front(), maxScene);
+
+  CHECK(generator.arrangementEnabled());
+  CHECK(generator.sceneCount() == 2);
+  CHECK(!sectionByBar.empty());
+  if (!sectionByBar.empty()) {
+    CHECK(sectionByBar.front() == 0);  // emergence first
+  }
+  CHECK(std::find(sectionByBar.begin(), sectionByBar.end(), 2) !=
+        sectionByBar.end());  // climax later
+  CHECK(maxScene >= 1);
+
+  // Disabling returns control to the autonomous walk.
+  generator.setArrangement(scenes, false, false);
+  generator.render(voices, kBlock);
+  CHECK(!generator.arrangementEnabled());
+}
+
+void testProjectArchive() {
+  std::printf("project archive\n");
+  namespace fs = std::filesystem;
+  const fs::path path =
+      fs::temp_directory_path() / "acna_project_test.acnap";
+  std::error_code ec;
+  fs::remove(path, ec);
+
+  const std::vector<uint8_t> state{1, 2, 3, 4, 5, 6, 7, 8};
+  CHECK(acna::writeProjectArchive(path.string(), state,
+                                  "{\"product\":\"ACNA PLAITBOX\"}",
+                                  "{\"voices\":[]}"));
+
+  std::vector<uint8_t> loaded;
+  CHECK(acna::readProjectArchive(path.string(), loaded));
+  CHECK(loaded == state);
+
+  std::string manifest;
+  CHECK(acna::readProjectManifest(path.string(), manifest));
+  CHECK(manifest.find("ACNA PLAITBOX") != std::string::npos);
+
+  const auto size = fs::file_size(path, ec);
+  std::printf("  archive: %lld bytes\n", static_cast<long long>(size));
+  CHECK(size > 100);
+
+  fs::remove(path, ec);
 }
 
 void testWavWriter() {  std::printf("wav writer\n");
@@ -889,6 +1004,8 @@ int main() {
   testEvolutionAndMemory();
   testChronicle();
   testOfflineExport();
+  testArrangement();
+  testProjectArchive();
   testWavWriter();
 
   std::printf("-----------------------\n");

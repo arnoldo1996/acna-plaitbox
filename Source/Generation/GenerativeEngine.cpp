@@ -105,6 +105,16 @@ void GenerativeEngine::reset() {
   sectionIndex_.store(section_, std::memory_order_relaxed);
   sectionBarsLeftOut_.store(sectionBarsLeft_, std::memory_order_relaxed);
 
+  sceneIndex_ = 0;
+  barsIntoScene_ = 0;
+  sceneIndexOut_.store(0, std::memory_order_relaxed);
+  sceneBarsOut_.store(0, std::memory_order_relaxed);
+  sceneCountOut_.store(arrangement_.count, std::memory_order_relaxed);
+  arrangementEnabled_.store(arrangement_.enabled, std::memory_order_relaxed);
+  if (arrangement_.enabled && arrangement_.count > 0) {
+    applyArrangementScene();
+  }
+
   globalStep_ = 0;
   barCount_ = 0;
   harmonicRoot_ = 0;
@@ -166,6 +176,36 @@ void GenerativeEngine::setNoteCallback(
   noteCallback_ = std::move(callback);
 }
 
+bool GenerativeEngine::setArrangement(const std::vector<Scene>& scenes,
+                                      bool enabled, bool loop) {
+  ArrangementSnapshot snapshot;
+  snapshot.count = static_cast<int>(std::min<size_t>(scenes.size(), 32));
+  for (int i = 0; i < snapshot.count; ++i) {
+    snapshot.scenes[i].section = std::max(0, std::min(4, scenes[static_cast<size_t>(i)].section));
+    snapshot.scenes[i].bars = std::max(1, std::min(256, scenes[static_cast<size_t>(i)].bars));
+  }
+  snapshot.enabled = enabled && snapshot.count > 0;
+  snapshot.loop = loop;
+  return arrangementQueue_.push(snapshot);
+}
+
+bool GenerativeEngine::arrangementEnabled() const {
+  return arrangementEnabled_.load(std::memory_order_relaxed);
+}
+
+void GenerativeEngine::applyArrangementScene() {
+  if (arrangement_.count <= 0) {
+    return;
+  }
+  const Scene& scene = arrangement_.scenes[std::max(0, std::min(arrangement_.count - 1, sceneIndex_))];
+  section_ = std::max(0, std::min(4, scene.section));
+  sectionBarsLeft_ = std::max(1, scene.bars - barsIntoScene_);
+  sectionIndex_.store(section_, std::memory_order_relaxed);
+  sectionBarsLeftOut_.store(sectionBarsLeft_, std::memory_order_relaxed);
+  sceneIndexOut_.store(sceneIndex_, std::memory_order_relaxed);
+  sceneBarsOut_.store(barsIntoScene_, std::memory_order_relaxed);
+}
+
 void GenerativeEngine::publishMotif(int voice) {
   const VoiceState& state = states_[voice];
   const size_t index = static_cast<size_t>(voice);
@@ -220,8 +260,7 @@ void GenerativeEngine::drainControls() {
   while (intentQueue_.pop(&incoming)) {
     intent_ = incoming;
     haveNew = true;
-  }
-  if (haveNew) {
+  }  if (haveNew) {
     intent_.density = clamp01(intent_.density);
     intent_.energy = clamp01(intent_.energy);
     intent_.complexity = clamp01(intent_.complexity);
@@ -238,6 +277,22 @@ void GenerativeEngine::drainControls() {
   if (reseed_.exchange(false, std::memory_order_acquire)) {
     activeSeed_ = requestedSeed_.load(std::memory_order_relaxed);
     reset();
+  }
+
+  ArrangementSnapshot incomingArrangement;
+  bool haveArrangement = false;
+  while (arrangementQueue_.pop(&incomingArrangement)) {
+    arrangement_ = incomingArrangement;
+    haveArrangement = true;
+  }
+  if (haveArrangement) {
+    arrangementEnabled_.store(arrangement_.enabled, std::memory_order_relaxed);
+    sceneCountOut_.store(arrangement_.count, std::memory_order_relaxed);
+    sceneIndex_ = 0;
+    barsIntoScene_ = 0;
+    if (arrangement_.enabled && arrangement_.count > 0) {
+      applyArrangementScene();
+    }
   }
 }
 
@@ -492,7 +547,20 @@ void GenerativeEngine::updateEvolution() {
       std::fmod(static_cast<double>(barCount_) / arcBars_, 1.0);
   arcProgress_.store(static_cast<float>(position), std::memory_order_relaxed);
 
-  if (--sectionBarsLeft_ <= 0) {
+  if (arrangement_.enabled && arrangement_.count > 0) {
+    ++barsIntoScene_;
+    sceneBarsOut_.store(barsIntoScene_, std::memory_order_relaxed);
+    if (barsIntoScene_ >= arrangement_.scenes[sceneIndex_].bars) {
+      barsIntoScene_ = 0;
+      if (sceneIndex_ + 1 < arrangement_.count) {
+        ++sceneIndex_;
+      } else if (arrangement_.loop) {
+        sceneIndex_ = 0;
+      }
+      applyArrangementScene();
+    }
+    sceneIndexOut_.store(sceneIndex_, std::memory_order_relaxed);
+  } else if (--sectionBarsLeft_ <= 0) {
     nextSection();
   }
 

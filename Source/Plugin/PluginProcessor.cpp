@@ -7,6 +7,7 @@
 #include <mutex>
 
 #include "PluginEditor.h"
+#include "Export/ProjectArchive.h"
 
 namespace {
 constexpr const char* kMasterGainId = "masterGain";
@@ -677,7 +678,7 @@ void AcnaPlaitboxAudioProcessor::revealCaptureFolder() const {
 // ---------------------------------------------------------------------------
 
 void AcnaPlaitboxAudioProcessor::startExport(int bars, bool stems, bool midi,
-                                             bool loops, bool float32,
+                                             bool loops, int format,
                                              int variations) {
   if (exportRunning_.load(std::memory_order_relaxed)) {
     return;
@@ -693,7 +694,7 @@ void AcnaPlaitboxAudioProcessor::startExport(int bars, bool stems, bool midi,
   settings.stems = stems;
   settings.midi = midi;
   settings.loops = loops;
-  settings.float32 = float32;
+  settings.format = static_cast<acna::ExportFileFormat>(juce::jlimit(0, 2, format));
   settings.variations = juce::jlimit(1, 8, variations);
   settings.seed = generator_.seed();
   settings.intent = buildIntentFromParameters();
@@ -710,6 +711,18 @@ void AcnaPlaitboxAudioProcessor::startExport(int bars, bool stems, bool midi,
   settings.voices.reserve(acna::kMaxVoices);
   for (int i = 0; i < acna::kMaxVoices; ++i) {
     settings.voices.push_back(voiceConfig(i));
+  }
+  {
+    std::lock_guard<std::mutex> lock(arrangementMutex_);
+    settings.scenes.reserve(arrangementScenes_.size());
+    for (const auto& scene : arrangementScenes_) {
+      acna::ArrangementSceneSetting converted;
+      converted.section = scene.section;
+      converted.bars = scene.bars;
+      settings.scenes.push_back(converted);
+    }
+    settings.arrangementEnabled = arrangementEnabledSetting_;
+    settings.arrangementLoop = arrangementLoopSetting_;
   }
   settings.pluginState = serialiseState();
 
@@ -785,6 +798,102 @@ void AcnaPlaitboxAudioProcessor::revealExportsFolder() const {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Arrangement (M6)
+// ---------------------------------------------------------------------------
+
+std::vector<acna::GenerativeEngine::Scene>
+AcnaPlaitboxAudioProcessor::arrangement() const {
+  std::lock_guard<std::mutex> lock(arrangementMutex_);
+  return arrangementScenes_;
+}
+
+void AcnaPlaitboxAudioProcessor::setArrangement(
+    const std::vector<acna::GenerativeEngine::Scene>& scenes, bool enabled,
+    bool loop) {
+  {
+    std::lock_guard<std::mutex> lock(arrangementMutex_);
+    arrangementScenes_ = scenes;
+    arrangementEnabledSetting_ = enabled;
+    arrangementLoopSetting_ = loop;
+  }
+  arrangementDirty_.store(true, std::memory_order_release);
+  syncArrangement();
+}
+
+void AcnaPlaitboxAudioProcessor::syncArrangement() {
+  if (!arrangementDirty_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::vector<acna::GenerativeEngine::Scene> scenes;
+  bool enabled = false;
+  bool loop = true;
+  {
+    std::lock_guard<std::mutex> lock(arrangementMutex_);
+    scenes = arrangementScenes_;
+    enabled = arrangementEnabledSetting_;
+    loop = arrangementLoopSetting_;
+  }
+  if (generator_.setArrangement(scenes, enabled, loop)) {
+    arrangementDirty_.store(false, std::memory_order_release);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Project archive
+// ---------------------------------------------------------------------------
+
+bool AcnaPlaitboxAudioProcessor::saveProject(const std::string& path) {
+  const std::vector<uint8_t> state = serialiseState();
+
+  const auto scenes = arrangement();
+  juce::String manifest;
+  manifest << "{\n";
+  manifest << "  \"product\": \"ACNA PLAITBOX\",\n";
+  manifest << "  \"version\": 1,\n";
+  manifest << "  \"name\": \""
+           << juce::File(juce::String(path)).getFileNameWithoutExtension()
+           << "\",\n";
+  manifest << "  \"created\": " << juce::Time::getCurrentTime().toMilliseconds()
+           << ",\n";
+  manifest << "  \"seed\": " << generator_.seed() << ",\n";
+  manifest << "  \"tempo\": " << generator_.tempo() << ",\n";
+  manifest << "  \"bar\": " << generator_.currentBar() << ",\n";
+  manifest << "  \"scenes\": " << static_cast<int>(scenes.size()) << ",\n";
+  manifest << "  \"captures\": " << static_cast<int>(chronicle_.captures().size())
+           << "\n";
+  manifest << "}\n";
+
+  juce::String voices;
+  voices << "{\n  \"voices\": [\n";
+  for (int i = 0; i < acna::kMaxVoices; ++i) {
+    const auto config = voiceConfig(i);
+    voices << "    {\"index\": " << i << ", \"model\": "
+           << acna::modelInfo(config.model).name << ", \"level\": " << config.level
+           << ", \"pan\": " << config.pan << "}"
+           << (i + 1 < acna::kMaxVoices ? ",\n" : "\n");
+  }
+  voices << "  ]\n}\n";
+
+  return acna::writeProjectArchive(path, state, manifest.toStdString(),
+                                   voices.toStdString());
+}
+
+bool AcnaPlaitboxAudioProcessor::loadProject(const std::string& path) {
+  std::vector<uint8_t> state;
+  if (!acna::readProjectArchive(path, state) || state.empty()) {
+    return false;
+  }
+  setTransportPlaying(false);
+  setContinuousCapture(false);
+  panic();
+  setStateInformation(state.data(), static_cast<int>(state.size()));
+  lastSentIntent_ = buildIntentFromParameters();
+  intentValid_ = true;
+  syncArrangement();
+  return true;
+}
+
 void AcnaPlaitboxAudioProcessor::panic() {  for (int i = 0; i < acna::kMaxVoices; ++i) {
     voiceManager_.voice(i).allNotesOff();
     voiceManager_.voice(i).noteOff();
@@ -829,6 +938,20 @@ void AcnaPlaitboxAudioProcessor::getStateInformation(juce::MemoryBlock& destData
   root.appendChild(voicesTree, nullptr);
   root.appendChild(parameters_.copyState(), nullptr);
 
+  juce::ValueTree arrangementTree("ARRANGEMENT");
+  {
+    std::lock_guard<std::mutex> lock(arrangementMutex_);
+    arrangementTree.setProperty("enabled", arrangementEnabledSetting_, nullptr);
+    arrangementTree.setProperty("loop", arrangementLoopSetting_, nullptr);
+    for (const auto& scene : arrangementScenes_) {
+      juce::ValueTree sceneTree("SCENE");
+      sceneTree.setProperty("section", scene.section, nullptr);
+      sceneTree.setProperty("bars", scene.bars, nullptr);
+      arrangementTree.appendChild(sceneTree, nullptr);
+    }
+  }
+  root.appendChild(arrangementTree, nullptr);
+
   if (auto xml = root.createXml()) {
     copyXmlToBinary(*xml, destData);
   }
@@ -853,8 +976,7 @@ void AcnaPlaitboxAudioProcessor::setStateInformation(const void* data, int sizeI
   }
 
   auto voicesTree = root.getChildWithName(kVoicesTreeType);
-  if (voicesTree.isValid()) {
-    for (int i = 0; i < voicesTree.getNumChildren(); ++i) {
+  if (voicesTree.isValid()) {    for (int i = 0; i < voicesTree.getNumChildren(); ++i) {
       auto voice = voicesTree.getChild(i);
       const int index = static_cast<int>(voice.getProperty("index", i));
       if (index < 0 || index >= acna::kMaxVoices) {
@@ -884,6 +1006,23 @@ void AcnaPlaitboxAudioProcessor::setStateInformation(const void* data, int sizeI
       setVoiceMute(index, static_cast<bool>(voice.getProperty("mute", false)));
       setVoiceSolo(index, static_cast<bool>(voice.getProperty("solo", false)));
     }
+  }
+
+  if (auto arrangementTree = root.getChildWithName("ARRANGEMENT");
+      arrangementTree.isValid()) {
+    std::vector<acna::GenerativeEngine::Scene> scenes;
+    for (int i = 0; i < arrangementTree.getNumChildren(); ++i) {
+      auto sceneTree = arrangementTree.getChild(i);
+      acna::GenerativeEngine::Scene scene;
+      scene.section = juce::jlimit(0, 4, static_cast<int>(
+                                            sceneTree.getProperty("section", 1)));
+      scene.bars = juce::jlimit(1, 256, static_cast<int>(
+                                           sceneTree.getProperty("bars", 8)));
+      scenes.push_back(scene);
+    }
+    setArrangement(scenes,
+                   static_cast<bool>(arrangementTree.getProperty("enabled", false)),
+                   static_cast<bool>(arrangementTree.getProperty("loop", true)));
   }
 }
 juce::AudioProcessorEditor* AcnaPlaitboxAudioProcessor::createEditor() {

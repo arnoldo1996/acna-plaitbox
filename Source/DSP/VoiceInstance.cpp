@@ -293,7 +293,9 @@ void VoiceInstance::renderChunk(float* interleaved,
   samplesSinceStart_ += numFrames;
 
   // ---- synthesis --------------------------------------------------------
-  dsp_.render(outBuffer_.data(), auxBuffer_.data(), numFrames);
+  // Voices with no aux send skip the second resampler pass entirely.
+  const bool useAux = audioParams_.auxSend > 1.0e-4f;
+  dsp_.render(outBuffer_.data(), useAux ? auxBuffer_.data() : nullptr, numFrames);
 
   const float targetLevel =
       audioParams_.enabled ? std::max(0.0f, std::min(1.0f, audioParams_.level))
@@ -317,7 +319,7 @@ void VoiceInstance::renderChunk(float* interleaved,
   for (int i = 0; i < numFrames; ++i) {
     const float mono =
         (outBuffer_[static_cast<size_t>(i)] * outSend +
-         auxBuffer_[static_cast<size_t>(i)] * auxSend) *
+         (useAux ? auxBuffer_[static_cast<size_t>(i)] * auxSend : 0.0f)) *
         levelSmoothed_ * velocityGain_;
     const size_t outIndex =
         static_cast<size_t>(startSample + i) * static_cast<size_t>(numChannels);

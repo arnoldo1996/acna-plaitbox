@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cmath>
+#include <mutex>
 #include <functional>
 
 namespace {
@@ -794,7 +795,7 @@ class ComposePanel final : public juce::Component {
     variationsBox_.setSelectedId(1, juce::dontSendNotification);
     addAndMakeVisible(variationsBox_);
 
-    formatBox_.addItemList({"WAV 32-BIT FLOAT", "WAV 16-BIT"}, 1);
+    formatBox_.addItemList({"WAV 32-BIT FLOAT", "WAV 16-BIT", "AIFF 16-BIT"}, 1);
     formatBox_.setSelectedId(1, juce::dontSendNotification);
     addAndMakeVisible(formatBox_);
 
@@ -820,6 +821,44 @@ class ComposePanel final : public juce::Component {
     openFolderButton_.setButtonText("OPEN EXPORTS FOLDER");
     openFolderButton_.onClick = [this] { processor_.revealExportsFolder(); };
     addAndMakeVisible(openFolderButton_);
+
+    saveProjectButton_.onClick = [this] {
+      chooser_ = std::make_unique<juce::FileChooser>(
+          "Save ACNA project",
+          juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+              .getChildFile("ACNA PLAITBOX")
+              .getChildFile("Session.acnap"),
+          "*.acnap");
+      chooser_->launchAsync(
+          juce::FileBrowserComponent::saveMode |
+              juce::FileBrowserComponent::canSelectFiles |
+              juce::FileBrowserComponent::warnAboutOverwriting,
+          [this](const juce::FileChooser& chooser) {
+            const auto result = chooser.getResult();
+            if (result != juce::File()) {
+              processor_.saveProject(result.getFullPathName().toStdString());
+            }
+          });
+    };
+    addAndMakeVisible(saveProjectButton_);
+
+    loadProjectButton_.onClick = [this] {
+      chooser_ = std::make_unique<juce::FileChooser>(
+          "Load ACNA project",
+          juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+              .getChildFile("ACNA PLAITBOX"),
+          "*.acnap");
+      chooser_->launchAsync(
+          juce::FileBrowserComponent::openMode |
+              juce::FileBrowserComponent::canSelectFiles,
+          [this](const juce::FileChooser& chooser) {
+            const auto result = chooser.getResult();
+            if (result != juce::File()) {
+              processor_.loadProject(result.getFullPathName().toStdString());
+            }
+          });
+    };
+    addAndMakeVisible(loadProjectButton_);
 
     list_.setModel(&model_);
     list_.setRowHeight(28);
@@ -956,6 +995,10 @@ class ComposePanel final : public juce::Component {
     renderButton_.setBounds(left.removeFromTop(36));
     left.removeFromTop(8);
     openFolderButton_.setBounds(left.removeFromTop(30));
+    left.removeFromTop(8);
+    saveProjectButton_.setBounds(left.removeFromTop(30));
+    left.removeFromTop(6);
+    loadProjectButton_.setBounds(left.removeFromTop(30));
 
     timelineBounds_ = right.removeFromBottom(60).reduced(0, 4);
     list_.setBounds(right.reduced(0, 18));
@@ -1000,7 +1043,8 @@ class ComposePanel final : public juce::Component {
     processor_.startExport(bars, stemsButton_.getToggleState(),
                            midiButton_.getToggleState(),
                            loopsButton_.getToggleState(),
-                           formatBox_.getSelectedId() == 1, variations);
+                           juce::jlimit(0, 2, formatBox_.getSelectedId() - 1),
+                           variations);
     refresh();
   }
 
@@ -1009,8 +1053,275 @@ class ComposePanel final : public juce::Component {
   juce::ComboBox barsBox_, variationsBox_, formatBox_;
   juce::TextButton stemsButton_, midiButton_, loopsButton_;
   juce::TextButton renderButton_, openFolderButton_;
+  juce::TextButton saveProjectButton_{"SAVE PROJECT"}, loadProjectButton_{"LOAD PROJECT"};
+  std::unique_ptr<juce::FileChooser> chooser_;
   juce::ListBox list_;
   Model model_;
+  juce::Rectangle<int> timelineBounds_;
+};
+
+// ---------------------------------------------------------------------------
+// Arrange page (M6)
+// ---------------------------------------------------------------------------
+
+class ArrangePanel final : public juce::Component {
+ public:
+  explicit ArrangePanel(AcnaPlaitboxAudioProcessor& processor)
+      : processor_(processor) {
+    scenes_ = processor_.arrangement();
+    enabled_ = processor_.arrangementEnabled();
+    loop_ = processor_.arrangementLoop();
+    if (scenes_.empty()) {
+      scenes_ = {{1, 16}, {2, 8}, {3, 8}};
+      push();
+    }
+
+    title_.setText("ARRANGE  /  SCENES", juce::dontSendNotification);
+    title_.setFont(font(15.0f, true));
+    title_.setColour(juce::Label::textColourId, kText);
+    addAndMakeVisible(title_);
+
+    status_.setFont(font(10.5f));
+    status_.setColour(juce::Label::textColourId, kDim);
+    addAndMakeVisible(status_);
+
+    enabledButton_.setButtonText("USE ARRANGEMENT");
+    enabledButton_.setClickingTogglesState(true);
+    enabledButton_.setToggleState(enabled_, juce::dontSendNotification);
+    enabledButton_.onClick = [this] {
+      enabled_ = enabledButton_.getToggleState();
+      push();
+    };
+    addAndMakeVisible(enabledButton_);
+
+    loopButton_.setButtonText("LOOP");
+    loopButton_.setClickingTogglesState(true);
+    loopButton_.setToggleState(loop_, juce::dontSendNotification);
+    loopButton_.onClick = [this] {
+      loop_ = loopButton_.getToggleState();
+      push();
+    };
+    addAndMakeVisible(loopButton_);
+
+    addButton_.setButtonText("ADD SCENE");
+    addButton_.onClick = [this] {
+      if (static_cast<int>(scenes_.size()) < kMaxRows) {
+        scenes_.push_back({1, 8});
+        push();
+        rebuild();
+      }
+    };
+    addAndMakeVisible(addButton_);
+
+    for (int i = 0; i < kMaxRows; ++i) {
+      Row& row = rows_[i];
+      row.section.addItemList({"EMERGENCE", "DEVELOPMENT", "CLIMAX", "DRIFT",
+                               "RETURN"}, 1);
+      row.section.onChange = [this, i] {
+        if (rebuilding_ || i >= static_cast<int>(scenes_.size())) {
+          return;
+        }
+        scenes_[static_cast<size_t>(i)].section =
+            juce::jmax(0, rows_[i].section.getSelectedId() - 1);
+        push();
+      };
+      addAndMakeVisible(row.section);
+
+      row.bars.addItemList({"4 BARS", "8 BARS", "16 BARS", "32 BARS"}, 1);
+      row.bars.onChange = [this, i] {
+        if (rebuilding_ || i >= static_cast<int>(scenes_.size())) {
+          return;
+        }
+        static const int values[] = {4, 8, 16, 32};
+        const int id = juce::jlimit(1, 4, rows_[i].bars.getSelectedId());
+        scenes_[static_cast<size_t>(i)].bars = values[id - 1];
+        push();
+      };
+      addAndMakeVisible(row.bars);
+
+      row.remove.setButtonText("X");
+      row.remove.onClick = [this, i] {
+        if (i < static_cast<int>(scenes_.size())) {
+          scenes_.erase(scenes_.begin() + i);
+          push();
+          rebuild();
+        }
+      };
+      addAndMakeVisible(row.remove);
+    }
+
+    rebuild();
+  }
+
+  void refresh() {
+    const auto state = processor_.exportState();
+    juce::ignoreUnused(state);
+    const int total = totalBars();
+    const double seconds =
+        total * 240.0 / std::max(20.0, processor_.generator().tempo());
+    int sceneIndex = 0;
+    {
+      std::lock_guard<std::mutex> lock(refreshMutex_);
+      sceneIndex = processor_.generator().sceneIndex();
+    }
+    status_.setText(
+        juce::String(scenes_.size()) + " SCENES   |   " + juce::String(total) +
+            " BARS   |   " + juce::String(seconds, 0) + " S   |   " +
+            (enabled_ ? "ACTIVE" : "AUTONOMOUS") +
+            (enabled_ ? ("   |   SCENE " + juce::String(sceneIndex + 1)) : ""),
+        juce::dontSendNotification);
+    status_.setColour(juce::Label::textColourId,
+                      enabled_ ? kVioletSoft : kDim);
+    repaint();
+  }
+
+  void paint(juce::Graphics& g) override {
+    g.fillAll(kPanelDeep);
+
+    auto bounds = getLocalBounds().reduced(16, 14);
+    auto header = bounds.removeFromTop(38);
+    g.setColour(kStroke.withAlpha(0.8f));
+    g.drawHorizontalLine(header.getBottom() + 6, static_cast<float>(bounds.getX()),
+                         static_cast<float>(bounds.getRight()));
+
+    // Timeline preview.
+    auto timeline = timelineBounds_;
+    if (!timeline.isEmpty() && !scenes_.empty()) {
+      g.setColour(kDim);
+      g.setFont(font(9.0f, true));
+      g.drawText("SCENE TIMELINE", timeline.removeFromTop(14),
+                 juce::Justification::centredLeft);
+      auto strip = timeline.removeFromTop(30).toFloat();
+      g.setColour(juce::Colour::fromRGB(30, 32, 40));
+      g.fillRoundedRectangle(strip, 4.0f);
+
+      static const juce::Colour colours[] = {
+          juce::Colour::fromRGB(120, 90, 200), juce::Colour::fromRGB(139, 92, 246),
+          juce::Colour::fromRGB(190, 120, 246), juce::Colour::fromRGB(70, 120, 200),
+          juce::Colour::fromRGB(90, 180, 200)};
+      const int total = juce::jmax(1, totalBars());
+      float x = strip.getX();
+      for (size_t i = 0; i < scenes_.size(); ++i) {
+        const float width = strip.getWidth() *
+                            static_cast<float>(scenes_[i].bars) /
+                            static_cast<float>(total);
+        juce::Rectangle<float> block(x, strip.getY(), width - 3.0f,
+                                     strip.getHeight());
+        const int section = juce::jlimit(0, 4, scenes_[i].section);
+        g.setColour(colours[section].withAlpha(0.8f));
+        g.fillRoundedRectangle(block, 4.0f);
+        if (width > 70.0f) {
+          const char* names[] = {"EMERGENCE", "DEVELOPMENT", "CLIMAX", "DRIFT",
+                                 "RETURN"};
+          g.setColour(juce::Colours::white.withAlpha(0.9f));
+          g.setFont(font(9.0f, true));
+          g.drawText(names[section], block.toNearestInt(),
+                     juce::Justification::centred);
+        }
+        x += width;
+      }
+
+      // Current scene marker.
+      if (enabled_) {
+        const int index = processor_.generator().sceneIndex();
+        if (index >= 0 && index < static_cast<int>(scenes_.size())) {
+          float markerX = strip.getX();
+          for (int i = 0; i < index; ++i) {
+            markerX += strip.getWidth() * static_cast<float>(scenes_[static_cast<size_t>(i)].bars) /
+                       static_cast<float>(total);
+          }
+          g.setColour(kText);
+          g.fillRect(markerX, strip.getY() - 3.0f, 2.0f, strip.getHeight() + 6.0f);
+        }
+      }
+    }
+  }
+
+  void resized() override {
+    auto bounds = getLocalBounds().reduced(16, 14);
+    auto header = bounds.removeFromTop(38);
+    auto titleArea = header.removeFromLeft(320);
+    title_.setBounds(titleArea.removeFromTop(20));
+    status_.setBounds(titleArea.removeFromTop(16));
+
+    bounds.removeFromTop(14);
+    auto left = bounds.removeFromLeft(300);
+    auto right = bounds;
+
+    enabledButton_.setBounds(left.removeFromTop(28));
+    left.removeFromTop(6);
+    auto toggleRow = left.removeFromTop(26);
+    loopButton_.setBounds(toggleRow.removeFromLeft(90));
+    toggleRow.removeFromLeft(8);
+    addButton_.setBounds(toggleRow.removeFromLeft(110));
+    left.removeFromTop(10);
+
+    for (int i = 0; i < kMaxRows; ++i) {
+      auto row = left.removeFromTop(32);
+      if (row.getBottom() > left.getBottom()) {
+        break;
+      }
+      rows_[i].section.setBounds(row.removeFromLeft(120));
+      row.removeFromLeft(6);
+      rows_[i].bars.setBounds(row.removeFromLeft(90));
+      row.removeFromLeft(6);
+      rows_[i].remove.setBounds(row.removeFromLeft(28));
+    }
+
+    timelineBounds_ = right.removeFromTop(60).reduced(0, 4);
+  }
+
+ private:
+  static constexpr int kMaxRows = 8;
+
+  struct Row {
+    juce::ComboBox section;
+    juce::ComboBox bars;
+    juce::TextButton remove;
+  };
+
+  int totalBars() const {
+    int total = 0;
+    for (const auto& scene : scenes_) {
+      total += juce::jmax(1, scene.bars);
+    }
+    return juce::jmax(1, total);
+  }
+
+  void push() {
+    processor_.setArrangement(scenes_, enabled_, loop_);
+    refresh();
+  }
+
+  void rebuild() {
+    rebuilding_ = true;
+    for (int i = 0; i < kMaxRows; ++i) {
+      Row& row = rows_[i];
+      const bool used = i < static_cast<int>(scenes_.size());
+      row.section.setVisible(used);
+      row.bars.setVisible(used);
+      row.remove.setVisible(used);
+      if (used) {
+        row.section.setSelectedId(scenes_[static_cast<size_t>(i)].section + 1,
+                                  juce::dontSendNotification);
+        const int bars = scenes_[static_cast<size_t>(i)].bars;
+        const int id = bars <= 4 ? 1 : (bars <= 8 ? 2 : (bars <= 16 ? 3 : 4));
+        row.bars.setSelectedId(id, juce::dontSendNotification);
+      }
+    }
+    rebuilding_ = false;
+    refresh();
+  }
+
+  AcnaPlaitboxAudioProcessor& processor_;
+  juce::Label title_, status_;
+  juce::TextButton enabledButton_, loopButton_, addButton_;
+  Row rows_[kMaxRows];
+  std::vector<acna::GenerativeEngine::Scene> scenes_;
+  bool enabled_ = false;
+  bool loop_ = true;
+  bool rebuilding_ = false;
+  mutable std::mutex refreshMutex_;
   juce::Rectangle<int> timelineBounds_;
 };
 
@@ -1242,6 +1553,7 @@ struct AcnaPlaitboxAudioProcessorEditor::Impl {
     capturePanel->onLoaded = [this] { setTab(0); };
 
     composePanel = std::make_unique<ComposePanel>(processor);
+    arrangePanel = std::make_unique<ArrangePanel>(processor);
   }
 
   void setTab(int index) {
@@ -1261,6 +1573,13 @@ struct AcnaPlaitboxAudioProcessorEditor::Impl {
       if (activeTab == 2) {
         composePanel->refresh();
         composePanel->toFront(false);
+      }
+    }
+    if (arrangePanel) {
+      arrangePanel->setVisible(activeTab == 3);
+      if (activeTab == 3) {
+        arrangePanel->refresh();
+        arrangePanel->toFront(false);
       }
     }
     if (onTabChanged) {
@@ -1315,6 +1634,11 @@ struct AcnaPlaitboxAudioProcessorEditor::Impl {
     }
     if (composePanel) {
       composePanel->setBounds(juce::Rectangle<int>(
+          0, header.getBottom(), bounds.getWidth(),
+          console.getY() - header.getBottom()));
+    }
+    if (arrangePanel) {
+      arrangePanel->setBounds(juce::Rectangle<int>(
           0, header.getBottom(), bounds.getWidth(),
           console.getY() - header.getBottom()));
     }
@@ -1462,6 +1786,7 @@ struct AcnaPlaitboxAudioProcessorEditor::Impl {
   std::unique_ptr<IconButton> playButton, regenerateButton, randomiseButton;
   std::unique_ptr<CapturePanel> capturePanel;
   std::unique_ptr<ComposePanel> composePanel;
+  std::unique_ptr<ArrangePanel> arrangePanel;
   std::unique_ptr<PowerButton> generatePower;
 
   juce::OwnedArray<VoiceStrip> strips;
@@ -1529,6 +1854,8 @@ AcnaPlaitboxAudioProcessorEditor::AcnaPlaitboxAudioProcessorEditor(
   impl_->capturePanel->setVisible(false);
   addAndMakeVisible(*impl_->composePanel);
   impl_->composePanel->setVisible(false);
+  addAndMakeVisible(*impl_->arrangePanel);
+  impl_->arrangePanel->setVisible(false);
   for (auto* strip : impl_->strips) {
     addAndMakeVisible(strip);
   }
@@ -1710,7 +2037,7 @@ void AcnaPlaitboxAudioProcessorEditor::paint(juce::Graphics& g) {
         inner.removeFromTop(30), juce::Justification::topLeft, 2);
   }
 
-  if (impl_->activeTab > 2) {
+  if (impl_->activeTab > 3) {
     auto body = getLocalBounds();
     body.removeFromTop(64);
     body.removeFromBottom(200);
@@ -1770,6 +2097,7 @@ bool AcnaPlaitboxAudioProcessorEditor::keyPressed(const juce::KeyPress& key) {
 
 void AcnaPlaitboxAudioProcessorEditor::timerCallback() {
   processor_.syncCaptureSettings();
+  processor_.syncArrangement();
 
   const bool running = processor_.generator().running() &&
                        processor_.generator().generating();
@@ -1803,5 +2131,8 @@ void AcnaPlaitboxAudioProcessorEditor::timerCallback() {
     if ((impl_->captureTick % 6) == 0 || impl_->processor.exportRunning()) {
       impl_->composePanel->refresh();
     }
+  }
+  if (impl_->activeTab == 3 && (impl_->captureTick % 10) == 0) {
+    impl_->arrangePanel->refresh();
   }
 }

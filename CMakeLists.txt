@@ -212,6 +212,76 @@ if(ACNA_BUILD_PLUGIN)
     DEPENDS AcnaPlaitbox_Standalone AcnaPlaitbox_VST3
     COMMENT "Packaging ACNA PLAITBOX ${PROJECT_VERSION}")
 
+  # ---------------------------------------------------------------------
+  # Windows installer (NSIS). The application goes into Program Files and
+  # the VST3 into the shared Common Files\VST3 folder, which is where hosts
+  # scan by default. Build with:
+  #
+  #   cmake --build build --config Release --target AcnaPlaitbox_Standalone
+  #   cpack --config build/CPackConfig.cmake -C Release -G NSIS
+  # ---------------------------------------------------------------------
+  install(TARGETS AcnaPlaitbox_Standalone
+          RUNTIME DESTINATION "."
+          COMPONENT Application)
+
+  install(FILES
+            "${CMAKE_SOURCE_DIR}/README.md"
+            "${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
+          DESTINATION "."
+          COMPONENT Documentation)
+
+  # The VST3 bundle is embedded directly into the installer and copied into the
+  # shared VST3 folder by NSIS (CPack forbids absolute install destinations).
+  #
+  # CPack rewrites double quotes in these snippets, so the source path is staged
+  # into a space-free folder and read with a wildcard (no quoting needed).
+  set(ACNA_NSIS_STAGE "$ENV{PUBLIC}/acna_plaitbox_stage")
+  file(TO_CMAKE_PATH "${ACNA_NSIS_STAGE}" ACNA_NSIS_STAGE)
+  file(TO_NATIVE_PATH "${ACNA_NSIS_STAGE}" ACNA_NSIS_STAGE_NATIVE)
+  add_custom_target(acna_installer_stage
+    COMMAND ${CMAKE_COMMAND} -E rm -rf "${ACNA_NSIS_STAGE}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${ACNA_NSIS_STAGE}"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_BINARY_DIR}/AcnaPlaitbox_artefacts/Release/VST3/ACNA PLAITBOX.vst3"
+            "${ACNA_NSIS_STAGE}/ACNA PLAITBOX.vst3"
+    DEPENDS AcnaPlaitbox_VST3
+    COMMENT "Staging VST3 for the installer")
+
+  # NSIS resolves File patterns at compile time and needs native separators; the
+  # backslashes must be doubled so CPackConfig parses.
+  string(REPLACE "\\" "\\\\" ACNA_NSIS_STAGE_ESCAPED "${ACNA_NSIS_STAGE_NATIVE}")
+  set(ACNA_NSIS_STAGE_GLOB "${ACNA_NSIS_STAGE_ESCAPED}\\\\ACNA*")
+
+  set(CPACK_NSIS_EXTRA_INSTALL_COMMANDS "
+    CreateDirectory $COMMONFILES64/VST3
+    SetOutPath $COMMONFILES64/VST3
+    File /r ${ACNA_NSIS_STAGE_GLOB}
+    SetOutPath $INSTDIR
+  ")
+  set(CPACK_NSIS_EXTRA_UNINSTALL_COMMANDS "
+    RMDir /r $COMMONFILES64/VST3/ACNA*
+  ")
+
+  set(CPACK_PACKAGE_NAME "ACNA PLAITBOX")
+  set(CPACK_PACKAGE_VENDOR "ACNA")
+  set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+  set(CPACK_PACKAGE_INSTALL_DIRECTORY "ACNA PLAITBOX")
+  set(CPACK_PACKAGE_FILE_NAME "ACNA-PLAITBOX-${PROJECT_VERSION}-win64")
+  set(CPACK_NSIS_DISPLAY_NAME "ACNA PLAITBOX")
+  set(CPACK_NSIS_PACKAGE_NAME "ACNA PLAITBOX ${PROJECT_VERSION}")
+  set(CPACK_NSIS_INSTALLED_ICON_NAME "ACNA PLAITBOX.exe")
+  set(CPACK_NSIS_MENU_LINKS "ACNA PLAITBOX.exe" "ACNA PLAITBOX")
+  set(CPACK_NSIS_MUI_FINISHPAGE_RUN "ACNA PLAITBOX.exe")
+  set(CPACK_NSIS_ENABLE_UNINSTALL_BEFORE_INSTALL ON)
+  set(CPACK_NSIS_MODIFY_PATH OFF)
+  set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES.md")
+  set(CPACK_OUTPUT_FILE_PREFIX "${CMAKE_BINARY_DIR}")
+  # Only ship our components. JUCE registers its own header install rules, which
+  # would otherwise end up in the installer.
+  set(CPACK_COMPONENTS_ALL "Application;Documentation")
+  set(CPACK_GENERATOR "NSIS")
+  include(CPack)
+
   # Headless verification of the plugin glue: instantiate the processor, render
   # MIDI, and round-trip the state without opening a window.
   if(ACNA_BUILD_PLUGIN_SMOKE)

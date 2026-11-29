@@ -35,6 +35,7 @@ pluginval at strictness 10.
 | **M6: `.acnap` project archive (ZIP, save/load)** | **Done** |
 | **M6: optimisation (aux fast path, +5% realtime)** | **Done** |
 | **M6: release packaging target (versioned ZIP)** | **Done** |
+| **Windows installer (NSIS): app + VST3 + shortcut + uninstaller** | **Done** |
 | Console UI: Generate, Capture, Compose, Arrange pages | Done |
 | Host automation for every generation parameter | Done |
 | JUCE 9 standalone + VST3, pluginval strictness 10 | Done |
@@ -61,6 +62,28 @@ cmake --build build --config Release --target acna_package
 ```
 
 DSP-only build (no JUCE download): add `-DACNA_BUILD_PLUGIN=OFF`.
+
+### Windows installer
+
+Requires [NSIS](https://nsis.sourceforge.io/) (`winget install NSIS.NSIS`).
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release --target AcnaPlaitbox_Standalone -j 8
+cmake --build build --config Release --target acna_installer_stage
+cpack --config build/CPackConfig.cmake -C Release -G NSIS
+```
+
+Result: **`build/ACNA-PLAITBOX-0.6.0-win64.exe`** (≈19 MB). It installs:
+
+| Destination | Contents |
+| --- | --- |
+| `C:\Program Files\ACNA PLAITBOX\` | `ACNA PLAITBOX.exe` (standalone), README, notices |
+| `C:\Program Files\Common Files\VST3\ACNA PLAITBOX.vst3` | the VST3 instrument |
+| Start menu | `ACNA PLAITBOX` shortcut |
+
+The installer requests administrator rights (for the shared VST3 folder) and registers an uninstaller.
+It is not code-signed yet, so Windows SmartScreen will warn on first run.
 
 > Automation hooks: `ACNA_AUTOPLAY=1`, `ACNA_TAB=n`, `ACNA_CAPTURE_DIR`, `ACNA_EXPORT_DIR`,
 > `ACNA_EXPORT_ON_START=<bars>`.
@@ -160,7 +183,8 @@ Release package                                    ACNA-PLAITBOX-0.6.0-Release.z
 - Scenes are section-based arrangements; arbitrary pattern clip editing is not implemented.
 - No in-app audition player for captures or exports.
 - `.acnap` is a store-only ZIP of state and metadata; captured audio is not embedded yet.
-- No installer or code signing; `acna_package` produces a portable ZIP.
+- The Windows installer is unsigned (no code-signing certificate), so SmartScreen warns on first run.
+- No macOS/Linux installer yet; the build produces app bundles/binaries on those platforms.
 - Per-voice parameters are not host-automatable (master and generation parameters are).
 
 ---

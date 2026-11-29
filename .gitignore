@@ -30,3 +30,7 @@ Thumbs.db
 
 # Offline exports
 /Exports/
+
+# CPack staging
+/_CPack_Packages/
+/package/

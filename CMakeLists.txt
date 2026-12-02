@@ -155,10 +155,10 @@ if(ACNA_BUILD_PLUGIN)
     JUCE_VST3_CAN_REPLACE_VST2=0)
 
   juce_add_plugin(AcnaPlaitbox
-    COMPANY_NAME "ACNA"
-    BUNDLE_ID "com.acna.plaitbox"
+    COMPANY_NAME "ACNA Audio"
+    BUNDLE_ID "audio.acna.plaitbox"
     PLUGIN_MANUFACTURER_CODE Acna
-    PLUGIN_CODE Plbx
+    PLUGIN_CODE AcPb
     PRODUCT_NAME "ACNA PLAITBOX"
     DESCRIPTION "16-voice generative music workstation"
     IS_SYNTH TRUE
@@ -170,7 +170,10 @@ if(ACNA_BUILD_PLUGIN)
     VST3_CATEGORIES "Instrument"
     FORMATS VST3 Standalone
     COPY_PLUGIN_AFTER_BUILD FALSE
-    MICROPHONE_PERMISSION_ENABLED FALSE)
+    MICROPHONE_PERMISSION_ENABLED FALSE
+    ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/Assets/acna-icon.png"
+    ICON_SMALL "${CMAKE_CURRENT_SOURCE_DIR}/Assets/acna-icon.png"
+    )
 
   target_sources(AcnaPlaitbox PRIVATE
     Source/Plugin/PluginProcessor.cpp

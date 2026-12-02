@@ -1,4 +1,8 @@
-#include "PluginEditor.h"
+﻿#include "PluginEditor.h"
+
+#include "AcnaUserPaths.h"
+#include "AcnaBrand.h"
+#include "AcnaBrandTheme.h"
 
 #include <array>
 #include <cmath>
@@ -11,18 +15,39 @@ namespace {
 // Palette / typography
 // ---------------------------------------------------------------------------
 
-const auto kBg = juce::Colour::fromRGB(11, 12, 16);
-const auto kPanel = juce::Colour::fromRGB(20, 22, 28);
-const auto kPanelAlt = juce::Colour::fromRGB(26, 29, 36);
-const auto kPanelDeep = juce::Colour::fromRGB(15, 16, 21);
-const auto kStroke = juce::Colour::fromRGB(44, 48, 58);
-const auto kText = juce::Colour::fromRGB(232, 234, 240);
-const auto kDim = juce::Colour::fromRGB(138, 143, 160);
-const auto kViolet = juce::Colour::fromRGB(139, 92, 246);
-const auto kVioletSoft = juce::Colour::fromRGB(167, 139, 250);
-const auto kCyan = juce::Colour::fromRGB(34, 211, 238);
-const auto kGreen = juce::Colour::fromRGB(74, 222, 160);
-const auto kRed = juce::Colour::fromRGB(244, 114, 126);
+juce::Colour kBg = juce::Colour::fromRGB(11, 12, 16);
+juce::Colour kPanel = juce::Colour::fromRGB(20, 22, 28);
+juce::Colour kPanelAlt = juce::Colour::fromRGB(26, 29, 36);
+juce::Colour kPanelDeep = juce::Colour::fromRGB(15, 16, 21);
+juce::Colour kStroke = juce::Colour::fromRGB(44, 48, 58);
+juce::Colour kText = juce::Colour::fromRGB(232, 234, 240);
+juce::Colour kDim = juce::Colour::fromRGB(138, 143, 160);
+juce::Colour kViolet = juce::Colour::fromRGB(139, 92, 246);
+juce::Colour kVioletSoft = juce::Colour::fromRGB(167, 139, 250);
+juce::Colour kCyan = juce::Colour::fromRGB(34, 211, 238);
+juce::Colour kGreen = juce::Colour::fromRGB(74, 222, 160);
+juce::Colour kRed = juce::Colour::fromRGB(244, 114, 126);
+
+void refreshBrandPalette() {
+  const auto& p = acna::brandtheme::palette();
+  kBg = p.background;
+  kPanel = p.surface;
+  kPanelAlt = p.surfaceAlt;
+  kPanelDeep = p.backgroundAlt;
+  kStroke = p.border;
+  kText = p.text;
+  kDim = p.textMuted;
+  kViolet = p.accent;
+  kVioletSoft = p.accentSoft;
+}
+
+struct BrandThemeInit {
+  BrandThemeInit() {
+    acna::brandtheme::initProduct(acna::brandtheme::Product::Plaitbox);
+    refreshBrandPalette();
+    acna::brandtheme::addListener([] { refreshBrandPalette(); });
+  }
+} brandThemeInit;
 
 juce::Font font(float height, bool bold = false) {
   auto options = juce::FontOptions().withHeight(height);
@@ -388,8 +413,8 @@ class Visualizer final : public juce::Component {
     g.setFont(font(9.5f, true));
     g.drawText("LIVE GENERATION  /  AUTONOMOUS", bounds.reduced(12.0f, 8.0f),
                juce::Justification::topLeft);
-    g.drawText(juce::String(processor_.generator().tempo(), 0) + " BPM   ·   BAR " +
-                   juce::String(processor_.generator().currentBar() + 1) + "   ·   STEP " +
+    g.drawText(juce::String(processor_.generator().tempo(), 0) + " BPM   Â·   BAR " +
+                   juce::String(processor_.generator().currentBar() + 1) + "   Â·   STEP " +
                    juce::String((processor_.generator().currentStep() % 16) + 1),
                bounds.reduced(12.0f, 8.0f).withTrimmedRight(6.0f),
                juce::Justification::topRight);
@@ -627,8 +652,8 @@ class CapturePanel final : public juce::Component {
 
     status_.setText(
         "ROLLING BUFFER " +
-            juce::String(processor_.chronicle().bufferedSeconds(), 1) + " S   ·   " +
-            (recording ? "RECORDING" : "LIVE") + "   ·   " +
+            juce::String(processor_.chronicle().bufferedSeconds(), 1) + " S   Â·   " +
+            (recording ? "RECORDING" : "LIVE") + "   Â·   " +
             juce::String(model_.items.size()) + " CAPTURES",
         juce::dontSendNotification);
     status_.setColour(juce::Label::textColourId, recording ? kRed : kDim);
@@ -825,9 +850,7 @@ class ComposePanel final : public juce::Component {
     saveProjectButton_.onClick = [this] {
       chooser_ = std::make_unique<juce::FileChooser>(
           "Save ACNA project",
-          juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
-              .getChildFile("ACNA PLAITBOX")
-              .getChildFile("Session.acnap"),
+          acna::userpaths::presets("PLAITBOX").getChildFile("Session.acnap"),
           "*.acnap");
       chooser_->launchAsync(
           juce::FileBrowserComponent::saveMode |
@@ -845,8 +868,7 @@ class ComposePanel final : public juce::Component {
     loadProjectButton_.onClick = [this] {
       chooser_ = std::make_unique<juce::FileChooser>(
           "Load ACNA project",
-          juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
-              .getChildFile("ACNA PLAITBOX"),
+          acna::userpaths::presets("PLAITBOX"),
           "*.acnap");
       chooser_->launchAsync(
           juce::FileBrowserComponent::openMode |
@@ -1335,16 +1357,15 @@ struct AcnaPlaitboxAudioProcessorEditor::Impl {
   Impl(AcnaPlaitboxAudioProcessor& p) : processor(p) {
     lookAndFeel = std::make_unique<PlaitboxLookAndFeel>();
 
-    logoTitle.setText("ACNA", juce::dontSendNotification);
-    logoTitle.setFont(font(20.0f, true));
-    logoTitle.setColour(juce::Label::textColourId, kText);
-    logoTitle.setJustificationType(juce::Justification::bottomLeft);
+    logoTitle.setImage(acna::brand::makeMarkImage(24, kText, kVioletSoft));
+    logoTitle.setImagePlacement(juce::RectanglePlacement::xLeft | juce::RectanglePlacement::yBottom
+                                | juce::RectanglePlacement::doNotResize);
     logoSub.setText("PLAITBOX", juce::dontSendNotification);
     logoSub.setFont(font(20.0f, true));
     logoSub.setColour(juce::Label::textColourId, kVioletSoft);
     logoSub.setJustificationType(juce::Justification::topLeft);
-    for (auto* label : {&logoTitle, &logoSub}) {
-      label->setInterceptsMouseClicks(false, false);
+    for (auto* c : { (juce::Component*) &logoTitle, (juce::Component*) &logoSub }) {
+      c->setInterceptsMouseClicks(false, false);
     }
 
     const juce::StringArray tabNames{"Generate", "Capture", "Compose", "Arrange",
@@ -1767,7 +1788,8 @@ struct AcnaPlaitboxAudioProcessorEditor::Impl {
   AcnaPlaitboxAudioProcessor& processor;
   std::unique_ptr<PlaitboxLookAndFeel> lookAndFeel;
 
-  juce::Label logoTitle, logoSub;
+  juce::ImageComponent logoTitle;
+  juce::Label logoSub;
   juce::OwnedArray<TabButton> tabs;
   int activeTab = 0;
   int captureTick = 0;
@@ -1983,9 +2005,9 @@ void AcnaPlaitboxAudioProcessorEditor::paint(juce::Graphics& g) {
     const int motif = generator.motifId(impl_->selectedVoice);
     g.setColour(kVioletSoft);
     g.setFont(font(9.0f, true));
-    g.drawText("MOTIF " + juce::String(motif).paddedLeft('0', 3) + "  ·  GEN " +
+    g.drawText("MOTIF " + juce::String(motif).paddedLeft('0', 3) + "  Â·  GEN " +
                    juce::String(generation) +
-                   (generator.motifReprise(impl_->selectedVoice) ? "  ·  REPRISE" : ""),
+                   (generator.motifReprise(impl_->selectedVoice) ? "  Â·  REPRISE" : ""),
                inner.removeFromTop(14), juce::Justification::centredLeft);
   }
 
@@ -2060,6 +2082,11 @@ void AcnaPlaitboxAudioProcessorEditor::resized() {
 }
 
 bool AcnaPlaitboxAudioProcessorEditor::keyPressed(const juce::KeyPress& key) {
+  if (acna::brandtheme::handleThemeKey(key)) {
+    refreshBrandPalette();
+    repaint();
+    return true;
+  }
   if (key == juce::KeyPress::spaceKey) {
     processor_.toggleTransport();
     return true;
@@ -2136,3 +2163,4 @@ void AcnaPlaitboxAudioProcessorEditor::timerCallback() {
     impl_->arrangePanel->refresh();
   }
 }
+

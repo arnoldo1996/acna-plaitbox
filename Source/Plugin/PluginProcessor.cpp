@@ -8,6 +8,7 @@
 
 #include "PluginEditor.h"
 #include "Export/ProjectArchive.h"
+#include "AcnaUserPaths.h"
 
 namespace {
 constexpr const char* kMasterGainId = "masterGain";
@@ -67,9 +68,7 @@ AcnaPlaitboxAudioProcessor::AcnaPlaitboxAudioProcessor()
 
   // Export destination.
   juce::File exportDir =
-      juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
-          .getChildFile("ACNA PLAITBOX")
-          .getChildFile("Exports");
+      acna::userpaths::exports("PLAITBOX");
   if (const char* overrideDir = std::getenv("ACNA_EXPORT_DIR")) {
     if (std::strlen(overrideDir) > 0) {
       exportDir = juce::File(juce::String::fromUTF8(overrideDir));
@@ -196,9 +195,7 @@ void AcnaPlaitboxAudioProcessor::prepareToPlay(double sampleRate, int samplesPer
 
   // Chronicle: disk-backed rolling buffer in the user's documents folder.
   juce::File captureDir =
-      juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
-          .getChildFile("ACNA PLAITBOX")
-          .getChildFile("Captures");
+      acna::userpaths::recordings("PLAITBOX");
   if (const char* overrideDir = std::getenv("ACNA_CAPTURE_DIR")) {
     if (std::strlen(overrideDir) > 0) {
       captureDir = juce::File(juce::String::fromUTF8(overrideDir));

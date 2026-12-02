@@ -39,6 +39,9 @@ void refreshBrandPalette() {
   kDim = p.textMuted;
   kViolet = p.accent;
   kVioletSoft = p.accentSoft;
+  kCyan = p.secondary;
+  kGreen = p.success;
+  kRed = p.danger;
 }
 
 struct BrandThemeInit {
